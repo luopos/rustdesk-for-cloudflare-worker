@@ -7,11 +7,11 @@
 	},
 	"dependencies": {
 		"@protobuf-ts/runtime": "^2.11.1",
-		"hono": "^4.10.4",
+		"hono": "^4.13.23",
 		"libsodium-wrappers": "^0.7.16"
 	},
 	"devDependencies": {
-		"@cloudflare/vitest-plugin": "^1.1.2",
+		"@cloudflare/vitest-plugin": "^1.10.3",
 		"@protobuf-ts/plugin": "^2.11.1",
 		"@protobuf-ts/protoc": "^2.11.1",
 		"@types/libsodium-wrappers": "^0.7.14",
@@ -19,8 +19,8 @@
 		"esbuild": "^0.28.2",
 		"tweetnacl": "^1.0.3",
 		"typescript": "5.8.3",
-		"vitest": "^4.1.11",
-		"wrangler": "^4.127.1"
+		"vitest": "^4.1.12",
+		"wrangler": "^4.171.0"
 	},
 	"scripts": {
 		"cf-typegen": "wrangler types",
