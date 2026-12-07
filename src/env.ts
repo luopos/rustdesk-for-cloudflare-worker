@@ -43,6 +43,14 @@ export type WorkerEnv = Env & {
 	MAX_RELAY_QUEUE_BYTES?: string
 	MAX_RELAY_BUFFERED_BYTES?: string
 	RELAY_HANDSHAKE_TIMEOUT_MS?: string
+	/**
+	 * punch 信令 socket 进入 punch 状态后的最长存活时间（毫秒），15000–120000。
+	 * 它只约束服务端 signalling 路由与 alarm，不决定客户端何时放弃 WebRTC 或
+	 * 触发 request_relay：原生/网页各有自己的直连超时与 4008 兜底计时。
+	 * 默认 45s，便于更快回收僵死的 signalling socket；调低前确认 ICE trickle
+	 * 已完成，否则会掐断本来能成的慢速直连。
+	 */
+	PUNCH_SIGNAL_TIMEOUT_MS?: string
 	MAX_PENDING_CONNECTIONS?: string
 	DO_LOCATION_HINT?: string
 	/** Set to "1" to log the first relay frames of each direction. */

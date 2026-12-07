@@ -266,7 +266,41 @@ a.btn { display: inline-block; text-decoration: none; line-height: 1.5; }
 }
 #frame { position: relative; line-height: 0; }
 #screen, #cursor { display: block; max-width: 100cqw; max-height: 100cqh; }
+#screen { touch-action: none; user-select: none; -webkit-user-select: none; }
 #screen:focus { outline: none; }
+/* 手机软键盘的输入锚点：必须真实可聚焦，不能用 display:none / visibility:hidden /
+   readonly / tabindex=-1，否则 iOS Safari 不会弹键盘。1px + opacity:0 + 16px 字号
+   （16px 避免 iOS 聚焦时自动缩放页面）是移动端通用的做法。位置留在 #stage 里，
+   不放进会被紧凑模式隐藏的 #sidebar。 */
+#remote-text { position: absolute; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; border: 0; padding: 0; margin: 0; font-size: 16px; pointer-events: none; }
+#touch-pointer { position: absolute; width: 24px; height: 30px; z-index: 1; pointer-events: none; transform: translate(-1px, -1px); filter: drop-shadow(0 1px 2px #0008); }
+#touch-pointer svg { display: block; width: 100%; height: 100%; }
+/* 参照原生 floating_mouse.dart：半透明分体鼠标、中央滚轮及底部圆弧移动区。
+   本体保持窄腰比例，按区放大、变蓝；工具键独立，不再盖一整条文字面板。 */
+#touch-controls { position: absolute; right: max(16px, env(safe-area-inset-right)); bottom: max(16px, env(safe-area-inset-bottom)); z-index: 3; width: 132px; touch-action: manipulation; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; filter: drop-shadow(0 2px 5px #0005); }
+.touch-tools { display: flex; margin-bottom: 8px; }
+#touch-controls button { display: grid; place-items: center; border: 0; padding: 0; color: #fff; background: rgba(128, 128, 128, .7); -webkit-tap-highlight-color: transparent; transition: background .12s, transform .12s; }
+#touch-controls button:focus-visible, #touch-move:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
+.touch-tools button { width: 44px; height: 44px; border-radius: 50%; background: rgba(45, 48, 54, .65) !important; }
+#touch-controls svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.touch-mouse { position: relative; width: 132px; height: 198px; }
+#touch-left, #touch-right { position: absolute; top: 0; width: 45px; height: 90px; }
+#touch-left { left: 0; border-radius: 36px 0 0 0; transform-origin: bottom right; }
+#touch-right { right: 0; border-radius: 0 36px 0 0; transform-origin: bottom left; }
+.touch-key-mark { width: 4px; height: 24px; border-radius: 3px; background: #ffffff80; }
+.touch-wheel { position: absolute; top: -3px; left: 46px; width: 40px; height: 110px; z-index: 2; display: flex; flex-direction: column; border-radius: 20px 20px 26px 26px; background: rgba(100, 100, 100, .7); }
+#touch-controls .touch-wheel button { width: 40px; min-height: 44px; flex: 1; background: transparent; border-radius: 20px; }
+.touch-wheel-grip { height: 18px; flex: none; margin: 0 10px; background: repeating-linear-gradient(to bottom, #ffffff99 0 2px, transparent 2px 6px); }
+#touch-move { position: absolute; left: 0; bottom: 0; width: 132px; height: 106px; display: grid; place-items: center; background: rgba(128, 128, 128, .7); border-radius: 0 0 62px 62px; touch-action: none; /* 中央凹口给滚轮留空，不画成一整块方板。 */ clip-path: polygon(0 0, 34% 0, 34% 8%, 38% 15%, 44% 19%, 56% 19%, 62% 15%, 66% 8%, 66% 0, 100% 0, 100% 100%, 0 100%); }
+#touch-move svg { width: 28px; height: 28px; margin-top: 12px; stroke: #ffffffb3; }
+#touch-controls button:active, #touch-controls #touch-drag[aria-pressed="true"], #touch-move.moving { background: rgba(33, 150, 243, .7) !important; }
+#touch-left:active, #touch-right:active { transform: scale(1.12); z-index: 3; }
+#touch-controls.dragging #touch-left { background: rgba(33, 150, 243, .7); }
+#touch-controls.scrolling .touch-wheel { background: rgba(33, 150, 243, .7); }
+#touch-help { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { #touch-controls button { transition: none; } }
+@container (max-height: 270px) { #touch-controls { right: 8px; bottom: 8px; transform: scale(.8); transform-origin: bottom right; } }
+@media (pointer: coarse) { footer .btn { min-height: 44px; } #app { height: 100dvh; } }
 #cursor {
 	position: absolute; inset: 0; width: 100%; height: 100%;
 	pointer-events: none;
@@ -355,6 +389,28 @@ footer .spacer { flex: 1; }
 				<div id="frame">
 					<canvas id="screen" tabindex="0"></canvas>
 					<canvas id="cursor"></canvas>
+					<span id="touch-pointer" aria-hidden="true" hidden><svg viewBox="0 0 24 30" xmlns="http://www.w3.org/2000/svg"><path d="M1 1 L1 24 L7.5 18.5 L12 28 L16 26 L11.5 17 L20 17 Z" fill="#fff" stroke="#222" stroke-width="1.5" stroke-linejoin="round"/></svg></span>
+				</div>
+				<!-- 手机软键盘锚点：点「键盘」后在用户手势里 focus，软键盘弹起后用
+				     input / compositionend 收字，经 seq 字段送远端（Legacy 模式）。 -->
+				<input id="remote-text" type="text" aria-label="远端文字输入" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" inputmode="text">
+				<div id="touch-controls" role="group" aria-label="模拟鼠标" aria-describedby="touch-help" hidden>
+					<div class="touch-tools">
+						<button id="touch-drag" type="button" aria-pressed="false" aria-label="锁定左键拖动" title="锁定左键拖动"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V6a4 4 0 0 1 8 0v4M12 14v3"/></svg></button>
+						<button id="touch-keyboard" type="button" aria-label="呼出手机键盘输入文字" title="键盘"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 16h10"/></svg></button>
+						<button id="touch-close" type="button" aria-label="关闭触控板" title="关闭触控板"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+					</div>
+					<div class="touch-mouse">
+						<button id="touch-left" type="button" aria-label="远端鼠标左键" title="左键"><span class="touch-key-mark" aria-hidden="true"></span></button>
+						<button id="touch-right" type="button" aria-label="远端鼠标右键" title="右键"><span class="touch-key-mark" aria-hidden="true"></span></button>
+						<div class="touch-wheel">
+							<button id="touch-scroll-up" type="button" aria-label="远端向上滚动" title="上滚"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 14 5-5 5 5"/></svg></button>
+							<span class="touch-wheel-grip" aria-hidden="true"></span>
+							<button id="touch-scroll-down" type="button" aria-label="远端向下滚动" title="下滚"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button>
+						</div>
+						<div id="touch-move" aria-label="滑动此处移动鼠标"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h.01M12 6h.01M16 6h.01M8 12h.01M12 12h.01M16 12h.01M8 18h.01M12 18h.01M16 18h.01" stroke-width="3.5"/></svg></div>
+					</div>
+					<span id="touch-help">在画面或鼠标下半部滑动移鼠标 · 轻点左键 · 双指滚动 · 锁形按钮锁定或松开拖动 · 键盘输入文字</span>
 				</div>
 			</div>
 		</section>
@@ -364,6 +420,7 @@ footer .spacer { flex: 1; }
 		<span class="status" id="status">未连接</span>
 		<span id="transport" title="实际数据通道"></span>
 		<span class="spacer"></span>
+		<button id="touch-toggle" class="btn ghost sm" type="button" aria-controls="touch-controls" aria-pressed="false" disabled>触控板</button>
 		<button id="panel-toggle" class="btn ghost sm" type="button" aria-controls="sidebar remote-controls" aria-expanded="true" title="收起或展开左侧设备栏与顶部控制条" disabled>收起面板</button>
 		<button id="fullscreen" class="btn ghost sm" type="button">全屏</button>
 		<button id="disconnect" class="btn ghost sm" type="button" disabled>断开</button>

@@ -13,6 +13,7 @@ import * as message from '../message'
 import { WebSession, MouseButton, MouseKind } from './session'
 import { CursorPainter, VideoRenderer, webCodecsSupported } from './video'
 import { SHORTCUTS, resolutionChoices, shortcutUnavailableReason } from './controls'
+import { TouchMouse } from './touch-mouse'
 
 /**
  * 粗粒度浏览器名，只为了让人从截图上就能判断「是不是该换个浏览器」。
@@ -180,6 +181,17 @@ interface Elements {
 	stageHint: HTMLElement
 	canvas: HTMLCanvasElement
 	overlay: HTMLCanvasElement
+	remoteText: HTMLInputElement
+	touchPointer: HTMLElement
+	touchControls: HTMLElement
+	touchToggle: HTMLButtonElement
+	touchLeft: HTMLButtonElement
+	touchRight: HTMLButtonElement
+	touchDrag: HTMLButtonElement
+	touchScrollUp: HTMLButtonElement
+	touchScrollDown: HTMLButtonElement
+	touchKeyboard: HTMLButtonElement
+	touchClose: HTMLButtonElement
 	status: HTMLElement
 	disconnectButton: HTMLButtonElement
 	fullscreenButton: HTMLButtonElement
@@ -229,6 +241,17 @@ function collect(): Elements {
 		stageHint: byId('stage-hint'),
 		canvas: byId<HTMLCanvasElement>('screen'),
 		overlay: byId<HTMLCanvasElement>('cursor'),
+		remoteText: byId<HTMLInputElement>('remote-text'),
+		touchPointer: byId('touch-pointer'),
+		touchControls: byId('touch-controls'),
+		touchToggle: byId<HTMLButtonElement>('touch-toggle'),
+		touchLeft: byId<HTMLButtonElement>('touch-left'),
+		touchRight: byId<HTMLButtonElement>('touch-right'),
+		touchDrag: byId<HTMLButtonElement>('touch-drag'),
+		touchScrollUp: byId<HTMLButtonElement>('touch-scroll-up'),
+		touchScrollDown: byId<HTMLButtonElement>('touch-scroll-down'),
+		touchKeyboard: byId<HTMLButtonElement>('touch-keyboard'),
+		touchClose: byId<HTMLButtonElement>('touch-close'),
 		status: byId('status'),
 		disconnectButton: byId<HTMLButtonElement>('disconnect'),
 		fullscreenButton: byId<HTMLButtonElement>('fullscreen'),
@@ -411,6 +434,32 @@ class App {
 	private moveScheduled = false
 	private peerInfo: message.PeerInfo | null = null
 	private readonly pressedKeys = new Map<string, message.KeyEvent>()
+	/** 触控板：手指相对移动，驱动远端光标；关闭时恢复直接点画面。 */
+	private touchPointer = false
+	/** 直接点画面时记住的远端位置，切到触控板要接着这个点走。 */
+	private lastPointer: { x: number; y: number } | null = null
+	/** 放大触控板命中区域时不改远端坐标，只放大 CSS 尺寸。 */
+	private readonly touchMouse = new TouchMouse({
+		move: (x, y) => this.sendMouse(MouseKind.MOVE, x, y, 0),
+		button: (down, button, x, y) => this.sendMouse(
+			down ? MouseKind.DOWN : MouseKind.UP,
+			x,
+			y,
+			button === 'right' ? MouseButton.RIGHT : MouseButton.LEFT,
+		),
+		wheel: (x, y, delta) => {
+			try {
+				this.session?.wheel(x, y, delta)
+			} catch {
+				/* 通道已断开。 */
+			}
+		},
+	})
+	/**
+	 * 直接触控模式按下的触点。必须跨事件保存在实例上：切后台时浏览器不一定补发
+	 * `touchend`，监听器里的局部变量丢了就再也补不了那次左键松开。
+	 */
+	private readonly touchContacts = new Map<number, { x: number; y: number }>()
 
 	start(): void {
 		this.bindChrome()
@@ -450,6 +499,181 @@ class App {
 		elements.disconnectButton.addEventListener('click', () => this.stop('已断开'))
 		elements.fullscreenButton.addEventListener('click', () => void this.toggleFullscreen())
 		elements.panelToggle.addEventListener('click', () => this.setCompactMode(!this.compactMode()))
+		elements.touchToggle.addEventListener('click', () => this.setTouchPointer(!this.touchPointer))
+		elements.touchClose.addEventListener('click', () => this.setTouchPointer(false))
+		elements.touchLeft.addEventListener('click', () => this.touchClick('left'))
+		elements.touchRight.addEventListener('click', () => this.touchClick('right'))
+		elements.touchDrag.addEventListener('click', () => {
+			this.control(() => {
+				this.touchMouse.toggleDrag()
+				this.syncTouchDrag()
+			})
+		})
+		elements.touchScrollUp.addEventListener('click', () => this.touchScroll(-1))
+		elements.touchScrollDown.addEventListener('click', () => this.touchScroll(1))
+		// 手机软键盘必须由真实用户手势同步 focus 可编辑元素才会弹起。这里不能
+		// setTimeout/await —— iOS Safari 只允许手势调用栈内的 focus 弹键盘。
+		// 先把值清空，避免上一轮未提交的候选串被重复发送。
+		elements.touchKeyboard.addEventListener('click', () => {
+			elements.remoteText.value = ''
+			elements.remoteText.focus({ preventScroll: true })
+		})
+		// 手机点面板按钮会把焦点夺走，键盘输入（方向键、组合键）之后就发不出去。
+		// 每次点击后把焦点还给画布；`preventScroll` 避免顺带把页面滚一下。
+		// 「键盘」按钮例外：它的目的就是让 remoteText 保持焦点以弹软键盘，回焦
+		// 画布会立刻把键盘收起来。
+		elements.touchControls.addEventListener('click', (event) => {
+			if (!this.touchPointer) return
+			if (event.target instanceof Node && elements.touchKeyboard.contains(event.target)) return
+			elements.canvas.focus({ preventScroll: true })
+		})
+		// 手机横竖屏、切全屏都会改可见区域，命中范围跟着画面走。
+		window.addEventListener('resize', () => this.syncTouchBounds())
+		document.addEventListener('fullscreenchange', () => this.syncTouchBounds())
+		// 切后台/锁屏时浏览器可能不补 `touchend`：客户端状态在页面这边，
+		// 只有这里能补发那次松开，否则远端会一直按着左键。
+		document.addEventListener('visibilitychange', () => {
+			if (document.visibilityState === 'visible') return
+			this.releaseAllInput()
+		})
+	}
+
+	/** 触控板开关：只在已连接时可用，断开后由 `stop()` 复位。 */
+	private setTouchPointer(enabled: boolean): void {
+		if (enabled && this.phase !== 'connected') return
+		// 无条件收口（幂等）：直接触控按住的左键和触控板锁定的拖动，松开发送不同，
+		// 必须先按旧模式补完再切状态。也顺手兜住「模式没变但仍有残留触点」的情况，
+		// 否则远端左键会一直按着。
+		this.releaseAllInput()
+		this.touchPointer = enabled
+		const { touchToggle, touchControls, touchPointer } = this.elements
+		touchToggle.setAttribute('aria-pressed', String(enabled))
+		touchToggle.textContent = enabled ? '退出触控板' : '触控板'
+		touchControls.hidden = !enabled
+		touchPointer.hidden = !enabled
+		if (!enabled) {
+			// 触控板模式从不在页面上发 DOWN，左键由 `reset()` 收口（已在上面做过），
+			// 这里只把本地覆盖层的位置清掉。
+			this.elements.touchPointer.style.removeProperty('left')
+			this.elements.touchPointer.style.removeProperty('top')
+			return
+		}
+		const last = this.lastPointer
+		// 先按真实尺寸建界、算比例，再接续直接模式留下的位置。
+		// 有 `last` 时不要在这里发钳位/居中的 MOVE：远端本来就停在 `last`，
+		// 发了反而先把它拉到中心，再靠下一次滑动跳回来。
+		this.syncTouchBounds(!last)
+		if (last) {
+			this.touchMouse.place(last.x, last.y)
+		} else {
+			// 新会话：同尺寸重连时 `setBounds` 会提前返回、不会自动居中，位置还停在
+			// 上一台设备留下的坐标。这里显式回到中心，并同步一次远端指针。
+			const remote = this.remoteSize()
+			this.touchMouse.place(remote.width / 2, remote.height / 2)
+			const home = this.touchMouse.position
+			this.sendMouse(MouseKind.MOVE, home.x, home.y, 0)
+		}
+		this.placeTouchPointer()
+	}
+
+	private syncTouchDrag(): void {
+		const dragging = this.touchMouse.dragging
+		this.elements.touchDrag.setAttribute('aria-pressed', String(dragging))
+		const label = dragging ? '松开左键拖动' : '锁定左键拖动'
+		this.elements.touchDrag.setAttribute('aria-label', label)
+		this.elements.touchDrag.title = label
+		this.elements.touchControls.classList.toggle('dragging', dragging)
+	}
+
+	private syncTouchFeedback(): void {
+		const count = this.touchPointer ? this.touchContacts.size : 0
+		this.elements.touchControls.classList.toggle('scrolling', count === 2)
+		byId('touch-move').classList.toggle('moving', count === 1)
+	}
+
+	private touchClick(button: 'left' | 'right'): void {
+		this.control(() => {
+			// 点击会强制松开锁定的拖动，按钮状态要跟着复位。
+			this.touchMouse.click(button)
+			this.syncTouchDrag()
+			this.placeTouchPointer()
+		})
+	}
+
+	private touchScroll(direction: number): void {
+		this.control(() => {
+			const point = this.touchMouse.position
+			this.session?.wheel(point.x, point.y, direction * 100)
+		})
+	}
+
+	private remoteSize(): { width: number; height: number } {
+		const size = this.session?.remoteSize ?? { width: 0, height: 0 }
+		return {
+			width: size.width || this.elements.canvas.width,
+			height: size.height || this.elements.canvas.height,
+		}
+	}
+
+	/**
+	 * 触控板命中区域按画面实际显示大小算，指针位置按远端像素算。
+	 *
+	 * `emitClampMove` 控制钳位/居中后要不要给远端补一条 `MOVE`：转屏、换显示器、
+	 * 改分辨率时要（否则远端指针还停在旧坐标）；开启触控板时不要，因为紧接着
+	 * 会用 `place()` 接续直接模式的位置，那条中心点的 `MOVE` 走反了。
+	 */
+	private syncTouchBounds(emitClampMove = true): void {
+		const remote = this.remoteSize()
+		const before = this.touchMouse.position
+		this.touchMouse.setBounds(remote.width, remote.height)
+		const rect = this.elements.canvas.getBoundingClientRect()
+		if (rect.width > 0 && rect.height > 0) {
+			this.touchMouse.setScale(remote.width / rect.width, remote.height / rect.height)
+		}
+		const after = this.touchMouse.position
+		const moved = after.x !== before.x || after.y !== before.y
+		if (emitClampMove && moved && this.phase === 'connected') {
+			this.sendMouse(MouseKind.MOVE, after.x, after.y, 0)
+		}
+		this.placeTouchPointer()
+		// `setBounds` 换尺寸时会顺手 `releaseDrag()`：锁定状态没了，按钮文案和
+		// aria-pressed 必须跟着复位，否则用户点「松开」反而又按下一次。
+		this.syncTouchDrag()
+	}
+
+	/** 把触控板光标画在手指该点的位置；超出画面就贴边。 */
+	private placeTouchPointer(): void {
+		const { touchPointer, canvas } = this.elements
+		if (!this.touchPointer || touchPointer.hidden) return
+		const remote = this.remoteSize()
+		const rect = canvas.getBoundingClientRect()
+		if (!remote.width || !remote.height || !rect.width || !rect.height) return
+		const point = this.touchMouse.position
+		touchPointer.style.left = `${(point.x / remote.width) * rect.width}px`
+		touchPointer.style.top = `${(point.y / remote.height) * rect.height}px`
+	}
+
+	/**
+	 * 所有鼠标发送走这一层：连接断了就丢，别让旧会话收到重连后的输入。
+	 * `modifiers` 必须一路透传：Ctrl/Shift+点击在远端是「多选」「拖选」，
+	 * 丢掉修饰键就退化成普通单击。
+	 */
+	private sendMouse(
+		kind: MouseKind,
+		x: number,
+		y: number,
+		button: number,
+		modifiers: message.ControlKey[] = [],
+	): void {
+		if (this.phase !== 'connected') return
+		const session = this.session
+		if (!session) return
+		this.lastPointer = { x, y }
+		try {
+			session.mouse(kind, x, y, button, modifiers)
+		} catch {
+			/* 通道已断开，`onClosed` 会负责收尾。 */
+		}
 	}
 
 	private bindControls(): void {
@@ -486,7 +710,11 @@ class App {
 			this.session!.refreshVideo()
 			e.controlNote.textContent = '已请求远端重发关键帧'
 		}))
-		e.viewMode.addEventListener('change', () => e.stage.classList.toggle('actual', e.viewMode.value === 'actual'))
+		e.viewMode.addEventListener('change', () => {
+			e.stage.classList.toggle('actual', e.viewMode.value === 'actual')
+			// 「实际大小」取消了 max-width/height 限制，canvas 显示尺寸会变。
+			if (this.touchPointer) this.syncTouchBounds()
+		})
 	}
 
 	private control(action: () => void): void {
@@ -1041,6 +1269,8 @@ class App {
 					? `${info.hostname || info.platform} · ${display.width}×${display.height}`
 					: info.hostname || '已连接'
 				this.syncOverlaySize(display?.width ?? 0, display?.height ?? 0)
+				// 换显示器或改分辨率后远端尺寸变了，触控板的命中范围和比例要重算。
+				if (this.touchPointer) this.syncTouchBounds()
 			},
 			onVideoFrame: (frame) => this.renderer?.handle(frame),
 			onCursor: (data) => this.cursor?.update(data),
@@ -1102,6 +1332,11 @@ class App {
 		}
 		this.phase = 'connected'
 		this.elements.remoteControls.disabled = false
+		this.elements.touchToggle.disabled = false
+		// 手机优先：尺寸稳定的设备直接进触控板，桌面保持原来的直接点选。
+		if (window.matchMedia?.('(pointer: coarse)').matches) {
+			this.setTouchPointer(true)
+		}
 		// 连上就把设备栏和控制条让给画面；页脚的按钮保留手动展开入口。
 		this.elements.panelToggle.disabled = false
 		this.setCompactMode(true)
@@ -1113,6 +1348,23 @@ class App {
 
 	private stop(reason: string): void {
 		const session = this.session
+		// 统一收口：补发按住键和直接触控左键的松开，并释放锁定的拖动。必须在
+		// `session` 和 `phase` 还活着时做，否则这些松开会被 `sendMouse` 直接吞掉，
+		// 远端键就一直按着。
+		this.releaseAllInput()
+		this.touchContacts.clear()
+		// 不清掉的话，重连另一台（或同尺寸的同一台）会从上一台设备的坐标开始。
+		this.lastPointer = null
+		this.touchPointer = false
+		this.elements.touchToggle.disabled = true
+		this.elements.touchToggle.setAttribute('aria-pressed', 'false')
+		this.elements.touchToggle.textContent = '触控板'
+		this.elements.touchControls.hidden = true
+		this.elements.touchPointer.hidden = true
+		// 断开时收起软键盘、丢掉未提交的候选串，否则下次连接会残留文本。
+		this.elements.remoteText.value = ''
+		this.elements.remoteText.blur()
+		this.syncTouchDrag()
 		this.session = null
 		this.phase = 'idle'
 		this.peerInfo = null
@@ -1178,6 +1430,9 @@ class App {
 		panelToggle.textContent = compact ? '展开面板' : '收起面板'
 		panelToggle.setAttribute('aria-expanded', String(!compact))
 		panelToggle.title = compact ? '展开左侧设备栏和顶部控制条' : '收起左侧设备栏和顶部控制条'
+		// 收起/展开会重排画面，canvas 的显示尺寸跟着变：触控板的 CSS→远端像素
+		// 比例必须重算，否则手机首次连接（先开触控板、后收面板）增益会偏大。
+		if (this.touchPointer) this.syncTouchBounds()
 	}
 
 	// --- 在线状态 -----------------------------------------------------------
@@ -1244,80 +1499,309 @@ class App {
 		canvas.addEventListener('contextmenu', (event) => event.preventDefault())
 
 		canvas.addEventListener('mousemove', (event) => {
-			const session = this.session
+			if (this.touchPointer) return
 			const point = this.toRemote(event)
-			this.cursor?.moveTo(
-				event.clientX - canvas.getBoundingClientRect().left,
-				event.clientY - canvas.getBoundingClientRect().top,
-			)
-			this.pendingMove = point
-			if (this.moveScheduled) {
-				return
-			}
-			this.moveScheduled = true
-			// 鼠标移动一帧发一次，`mousemove` 一秒能来几百条，全发会把上行塞满。
-			requestAnimationFrame(() => {
-				this.moveScheduled = false
-				const pending = this.pendingMove
-				if (!pending || !session) {
-					return
-				}
-				session.mouse(MouseKind.MOVE, pending.x, pending.y, 0, modifiersOf(event))
-			})
+			this.paintLocalCursor(event)
+			this.queueMove(point.x, point.y, modifiersOf(event))
 		})
 
 		canvas.addEventListener('mousedown', (event) => {
 			event.preventDefault()
 			canvas.focus()
-			const session = this.session
-			if (!session) {
-				return
-			}
+			if (this.touchPointer) return
 			const point = this.toRemote(event)
 			const button = event.button === 2
 				? MouseButton.RIGHT
 				: event.button === 1
 					? MouseButton.WHEEL_UP
 					: MouseButton.LEFT
-			session.mouse(MouseKind.DOWN, point.x, point.y, button, modifiersOf(event))
+			this.sendMouse(MouseKind.DOWN, point.x, point.y, button, modifiersOf(event))
 		})
 
 		canvas.addEventListener('mouseup', (event) => {
-			const session = this.session
-			if (!session) {
-				return
-			}
+			if (this.touchPointer) return
 			const point = this.toRemote(event)
 			const button = event.button === 2
 				? MouseButton.RIGHT
 				: event.button === 1
 					? MouseButton.WHEEL_UP
 					: MouseButton.LEFT
-			session.mouse(MouseKind.UP, point.x, point.y, button, modifiersOf(event))
+			this.sendMouse(MouseKind.UP, point.x, point.y, button, modifiersOf(event))
 		})
 
 		canvas.addEventListener('wheel', (event) => {
-			const session = this.session
-			if (!session) {
-				return
-			}
+			if (this.phase !== 'connected') return
 			event.preventDefault()
-			const point = this.toRemote(event)
-			session.wheel(point.x, point.y, event.deltaY)
+			const point = this.touchPointer ? this.touchMouse.position : this.toRemote(event)
+			try {
+				this.session?.wheel(point.x, point.y, event.deltaY)
+			} catch {
+				/* 通道已断开。 */
+			}
 		}, { passive: false })
+
+		this.bindTouch(canvas)
+		this.bindTouch(byId('touch-move'))
 
 		canvas.addEventListener('keydown', (event) => this.onKey(event, true))
 		canvas.addEventListener('keyup', (event) => this.onKey(event, false))
-		const release = () => {
-			if (this.phase === 'connected') {
-				for (const key of this.pressedKeys.values()) {
-					try { this.session?.key(message.KeyEvent.create({ ...key, down: false, press: false, modifiers: [] })) } catch { /* 通道已断开。 */ }
+		this.bindRemoteText()
+		const release = () => this.releaseAllInput()
+		canvas.addEventListener('blur', (event) => {
+			// 触控板模式下拖动是显式锁定的：只有「松开」按钮或断开才释放。手机上
+			// 点按钮时焦点会从画布移走（iOS 的 blur 还不带 relatedTarget），
+			// 按失焦就放掉会变成「点了松开却又按下」。这里只补键盘松开。
+			if (this.touchPointer) {
+				this.releaseKeys()
+				return
+			}
+			// 触控板按钮属于同一套输入面板：点“松开”时不能先 reset，
+			// 否则随后的 toggleDrag 会把刚释放的左键重新按下。
+			const next = event.relatedTarget
+			if (next instanceof Node && this.elements.touchControls.contains(next)) {
+				this.releaseKeys()
+				return
+			}
+			release()
+		})
+		window.addEventListener('blur', release)
+	}
+
+	/**
+	 * 失焦、切后台、断开前统一收口：补发按住键的松开、清空触点、释放拖动。
+	 * 直接触控模式下按住的左键也要在这里补 `UP`，不能只清本地记录。
+	 */
+	private releaseAllInput(): void {
+		this.releaseKeys()
+		// 只有直接触控模式需要补左键松开：触控板模式下页面从不发 DOWN，
+		// 锁定的拖动由 `touchMouse.reset()` 自己补，不能在这里重复发。
+		if (!this.touchPointer && this.touchContacts.size > 0) {
+			// 末点用 `lastPointer` 而不是 `touchMouse.position`：后者是触控板的相对
+			// 坐标，直接模式下可能还停在初始化时的 (0, 0)。
+			const point = this.lastPointer ?? this.touchMouse.position
+			this.sendMouse(MouseKind.UP, point.x, point.y, MouseButton.LEFT)
+		}
+		this.touchContacts.clear()
+		// 这一步会顺手把锁定的拖动也松开；必须在 `session` 还活着时做。
+		this.touchMouse.reset()
+		this.syncTouchDrag()
+		this.syncTouchFeedback()
+	}
+
+	/**
+	 * 只补发按键松开。焦点从画布移到触控面板的按钮上时用：那属于同一个输入
+	 * 面板，不能整段 `releaseAllInput()`（会把刚锁定的拖动也放掉）。
+	 */
+	private releaseKeys(): void {
+		const session = this.session
+		if (this.phase === 'connected' && session) {
+			for (const key of this.pressedKeys.values()) {
+				try {
+					session.key(message.KeyEvent.create({ ...key, down: false, press: false, modifiers: [] }))
+				} catch {
+					/* 通道已断开。 */
 				}
 			}
-			this.pressedKeys.clear()
 		}
-		canvas.addEventListener('blur', release)
-		window.addEventListener('blur', release)
+		this.pressedKeys.clear()
+	}
+
+	/**
+	 * 触摸输入。手机浏览器不保证合成鼠标事件，而且合成长按/拖动没法表达，
+	 * 所以自己接管：
+	 * - 直接模式：手指点哪儿就在哪儿按下，抬起在抬起的位置松。
+	 * - 触控板模式：手指只做相对移动，轻点算左键，双指滚动，右键由按钮发。
+	 *
+	 * `preventDefault` 同时抑制页面的滚动、缩放和后续合成鼠标事件，避免一次点两下。
+	 */
+	private bindTouch(surface: HTMLElement): void {
+		const canvas = this.elements.canvas
+		const active = this.touchContacts
+
+		const local = (touch: Touch) => {
+			const rect = canvas.getBoundingClientRect()
+			return { x: touch.clientX - rect.left, y: touch.clientY - rect.top }
+		}
+
+		surface.addEventListener('touchstart', (event) => {
+			if (this.phase !== 'connected') return
+			event.preventDefault()
+			canvas.focus()
+			// 以浏览器当前的触点全集为准：切后台回来时可能只补发部分 touchend，
+			// 只靠 `Map` 增量会一直以为还有手指按着，后续手势全被当成多指。
+			const live = new Set(Array.from(event.touches).map((touch) => touch.identifier))
+			for (const id of Array.from(active.keys())) {
+				if (live.has(id)) continue
+				active.delete(id)
+				// 页面恢复后浏览器可能已经丢了 touchend；core 也必须同步丢掉旧触点，
+				// 否则下一次 tap 仍会和幽灵手指组成双指手势。
+				if (this.touchPointer) this.touchMouse.end(id, event.timeStamp, true)
+			}
+			for (const touch of Array.from(event.changedTouches)) {
+				const point = local(touch)
+				active.set(touch.identifier, point)
+				if (this.touchPointer) {
+					// 第一根手指按下光标；第二根手指只累计滚动，不挪光标。
+					this.touchMouse.start(touch.identifier, point.x, point.y, event.timeStamp)
+					continue
+				}
+				if (active.size === 1) {
+					const remote = this.toRemotePoint(point)
+					this.sendMouse(MouseKind.MOVE, remote.x, remote.y, 0)
+					this.sendMouse(MouseKind.DOWN, remote.x, remote.y, MouseButton.LEFT)
+					this.cursor?.moveTo(point.x, point.y)
+				}
+			}
+			this.syncTouchFeedback()
+		}, { passive: false })
+
+		surface.addEventListener('touchmove', (event) => {
+			if (this.phase !== 'connected') return
+			event.preventDefault()
+			for (const touch of Array.from(event.changedTouches)) {
+				const point = local(touch)
+				if (!active.has(touch.identifier)) continue
+				active.set(touch.identifier, point)
+				if (this.touchPointer) {
+					this.touchMouse.move(touch.identifier, point.x, point.y)
+					continue
+				}
+				if (active.size !== 1) continue
+				const remote = this.toRemotePoint(point)
+				this.sendMouse(MouseKind.MOVE, remote.x, remote.y, 0)
+				this.cursor?.moveTo(point.x, point.y)
+			}
+			if (this.touchPointer) this.placeTouchPointer()
+		}, { passive: false })
+
+		const end = (event: TouchEvent) => {
+			if (this.phase !== 'connected') {
+				active.clear()
+				this.syncTouchFeedback()
+				return
+			}
+			if (event.cancelable) event.preventDefault()
+			for (const touch of Array.from(event.changedTouches)) {
+				if (!active.has(touch.identifier)) continue
+				const point = local(touch)
+				active.delete(touch.identifier)
+				if (this.touchPointer) {
+					// 浏览器会合并末尾的 touchmove，抬手位置可能比最后一次 move 新。
+					// 非 cancelled 先补一次，保证 tap 的位移判定看到真实终点；
+					// cancelled 不补，避免在取消手势上再产出一档滚动。
+					if (event.type !== 'touchcancel') {
+						this.touchMouse.move(touch.identifier, point.x, point.y)
+					}
+					this.touchMouse.end(touch.identifier, event.timeStamp, event.type === 'touchcancel')
+					continue
+				}
+				// 多指直接模式下不猜意图：只松开最初按下的左键。
+				if (active.size > 0) continue
+				const remote = this.toRemotePoint(point)
+				this.sendMouse(MouseKind.UP, remote.x, remote.y, MouseButton.LEFT)
+			}
+			if (this.touchPointer) {
+				this.placeTouchPointer()
+				this.syncTouchDrag()
+			}
+			this.syncTouchFeedback()
+		}
+		surface.addEventListener('touchend', end, { passive: false })
+		surface.addEventListener('touchcancel', end, { passive: false })
+	}
+
+	private toRemotePoint(point: { x: number; y: number }): { x: number; y: number } {
+		const rect = this.elements.canvas.getBoundingClientRect()
+		const size = this.remoteSize()
+		if (!rect.width || !rect.height) return { x: 0, y: 0 }
+		// 远端坐标是 0..width-1，取 width 会点到最后一列的边界外。
+		const maxX = Math.max(0, size.width - 1)
+		const maxY = Math.max(0, size.height - 1)
+		return {
+			x: Math.min(maxX, Math.max(0, (point.x / rect.width) * size.width)),
+			y: Math.min(maxY, Math.max(0, (point.y / rect.height) * size.height)),
+		}
+	}
+
+	/** 直接模式的本地光标提示：颜色由 `CursorPainter` 决定，这里只挪位置。 */
+	private paintLocalCursor(event: MouseEvent): void {
+		const rect = this.elements.canvas.getBoundingClientRect()
+		this.cursor?.moveTo(event.clientX - rect.left, event.clientY - rect.top)
+	}
+
+	/** 鼠标移动一帧发一次：`mousemove` 一秒能来几百条，全发会把上行塞满。 */
+	private queueMove(x: number, y: number, modifiers: message.ControlKey[]): void {
+		const session = this.session
+		if (!session) return
+		this.lastPointer = { x, y }
+		this.pendingMove = { x, y }
+		if (this.moveScheduled) return
+		this.moveScheduled = true
+		requestAnimationFrame(() => {
+			this.moveScheduled = false
+			const pending = this.pendingMove
+			if (!pending || this.session !== session || this.phase !== 'connected') return
+			try {
+				session.mouse(MouseKind.MOVE, pending.x, pending.y, 0, modifiers)
+			} catch {
+				/* 通道已断开。 */
+			}
+		})
+	}
+
+	/**
+	 * 手机软键盘的文字入口。canvas 不是可编辑元素，移动端浏览器不会为它弹键盘；
+	 * 必须用一个隐藏但可聚焦的 input 承接软键盘，再把文本送进协议。
+	 *
+	 * - 可打印文本走 `seq`（Legacy 模式），这是 RustDesk 被控端 process_seq 的路径，
+	 *   支持中文/emoji/任意 Unicode；`chr` 是扫描码语义，承载不了这些字符。
+	 * - 退格/回车/方向键等功能键仍走 onKey 的 ControlKey 分支。
+	 * - 中文输入法组字期间（composition）跳过 input，只在 compositionend 提交一次，
+	 *   否则会把未成词的拼音逐字母发给远端。
+	 */
+	private bindRemoteText(): void {
+		const input = this.elements.remoteText
+		let composing = false
+
+		const sendText = (text: string): void => {
+			const session = this.session
+			if (!text || !session || this.phase !== 'connected') return
+			session.key(message.KeyEvent.create({
+				down: true,
+				press: true,
+				union: { oneofKind: 'seq', seq: text },
+				modifiers: [],
+				mode: message.KeyboardMode.Legacy,
+			}))
+		}
+
+		input.addEventListener('compositionstart', () => { composing = true })
+		input.addEventListener('compositionend', () => {
+			composing = false
+			// input 事件里跳过了组字过程，这里提交最终成词文本。
+			sendText(input.value)
+			input.value = ''
+		})
+		input.addEventListener('input', () => {
+			if (composing) return
+			const value = input.value
+			// 每次发完就清空，value 就是本次新增的文本；避免重复发送。
+			sendText(value)
+			input.value = ''
+		})
+
+		// 功能键（退格/回车/方向键/Esc）在软键盘上也会产生 keydown，交给原来的
+		// ControlKey 映射处理。可打印字符不用 keydown，避免和 input 双发。
+		input.addEventListener('keydown', (event) => {
+			if (event.isComposing || [...event.key].length !== 1) {
+				this.onKey(event, true)
+			}
+		})
+		input.addEventListener('keyup', (event) => {
+			if (event.isComposing || [...event.key].length !== 1) {
+				this.onKey(event, false)
+			}
+		})
 	}
 
 	private onKey(event: KeyboardEvent, down: boolean): void {

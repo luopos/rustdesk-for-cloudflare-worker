@@ -122,13 +122,59 @@ export async function ensureAccountKey(env: WorkerEnv, userId: string): Promise<
 }
 
 /**
+ * signer 缓存，按 env 对象隔离，并用有界 LRU + TTL 防止长期运行的 isolate
+ * 无限累积账号（含已删账号）的 CryptoKey。
+ *
+ * 缓存条目带着派生时的密文/公钥/CRED_KEY 摘要：每次仍读一次 D1 行做对比，
+ * 但命中时跳过 HKDF + AES-GCM 解密 + importKey + 自签自验这一串 WebCrypto 操作。
+ * 摘要而不是原始 CRED_KEY 留在内存里；条目不一致（密文被篡改、跨行搬运、
+ * 换 CRED_KEY、过期）就删除旧条目并重新派生，照常 fail closed。
+ */
+interface CachedAccountSigner {
+	publicKey: string
+	secretEnc: string
+	credKeyFingerprint: string
+	signer: ServerSigner
+	cachedAt: number
+}
+const SIGNER_CACHE_MAX_ENTRIES = 128
+const SIGNER_CACHE_TTL_MS = 5 * 60_000
+const signerCache = new WeakMap<object, Map<string, CachedAccountSigner>>()
+
+async function sha256Hex(value: string): Promise<string> {
+	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
+	return [...new Uint8Array(digest)]
+		.map((byte) => byte.toString(16).padStart(2, '0'))
+		.join('')
+}
+
+/**
  * 只用指定账号的密文构建 signer。配置变更、篡改、跨行搬运和不配对的 seed/public
  * 全部抛错；不回退全局 key、不跳过签名，也不自动换掉已下发的身份根。
  */
 export async function accountSigner(env: WorkerEnv, userId: string): Promise<ServerSigner> {
 	const row = await ensureAccountKeyRow(env, userId)
+	const credKey = accountEncryptionSecret(env)
+	const credKeyFingerprint = await sha256Hex(credKey)
+	const perEnv = signerCache.get(env)
+	const cached = perEnv?.get(userId)
+	const now = Date.now()
+	if (cached && cached.publicKey === row.public_key
+		&& cached.secretEnc === row.secret_enc
+		&& cached.credKeyFingerprint === credKeyFingerprint
+		&& now - cached.cachedAt < SIGNER_CACHE_TTL_MS) {
+		// Map 的插入顺序就是 LRU 顺序；命中后挪到队尾。
+		if (perEnv) {
+			perEnv.delete(userId)
+			perEnv.set(userId, cached)
+		}
+		return cached.signer
+	}
+	// 过期/失配条目不再持有旧 CryptoKey；下面失败也要清掉。
+	perEnv?.delete(userId)
+
 	const secret = await openPassword(
-		accountEncryptionSecret(env),
+		credKey,
 		accountKeyAad(userId, row.public_key),
 		row.secret_enc,
 	)
@@ -144,6 +190,23 @@ export async function accountSigner(env: WorkerEnv, userId: string): Promise<Ser
 		// fromSecret 只 import seed，并不证明末尾 public 对应它；显式自验防止错配。
 		const proof = await signer.signIdPk('account-key-validation', row.public_key)
 		if (!await signer.verify(proof)) throw new Error(SIGNER_ERROR)
+		let cache = signerCache.get(env)
+		if (!cache) {
+			cache = new Map()
+			signerCache.set(env, cache)
+		}
+		cache.set(userId, {
+			publicKey: row.public_key,
+			secretEnc: row.secret_enc,
+			credKeyFingerprint,
+			signer,
+			cachedAt: Date.now(),
+		})
+		while (cache.size > SIGNER_CACHE_MAX_ENTRIES) {
+			const oldest = cache.keys().next().value
+			if (oldest === undefined) break
+			cache.delete(oldest)
+		}
 		return signer
 	} catch {
 		throw new Error(SIGNER_ERROR)

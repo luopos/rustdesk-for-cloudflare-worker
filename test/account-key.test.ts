@@ -180,6 +180,44 @@ describe('账号 Ed25519 key', () => {
 		expect(await bobSigner.verify(signed)).toBe(false)
 	})
 
+	it('重复派生同一未变账号返回缓存 signer，且指纹随密文变化而失效', async () => {
+		const alice = await seedAccount('cache-alice')
+		await ensureAccountKey(testEnv, alice.id)
+		const first = await accountSigner(testEnv, alice.id)
+		const second = await accountSigner(testEnv, alice.id)
+		// 行未变时复用同一个 signer 实例——punch 热路径不再重复 importKey。
+		expect(second).toBe(first)
+
+		// 篡改密文后指纹不匹配，必须重新派生并 fail closed（缓存不能掩盖篡改）。
+		const row = await storedKey(alice.id)
+		const tampered = row.secret_enc.split('.')
+		tampered[2] = (tampered[2][0] === 'A' ? 'B' : 'A') + tampered[2].slice(1)
+		await env.DB.prepare('UPDATE account_keys SET secret_enc = ? WHERE user_id = ?')
+			.bind(tampered.join('.'), alice.id).run()
+		await expect(accountSigner(testEnv, alice.id)).rejects.toThrow('账号签名密钥不可用')
+	})
+
+	it('缓存按 env 对象隔离，另一 env 不会直接复用 signer', async () => {
+		const alice = await seedAccount('cache-isolation-alice')
+		await ensureAccountKey(testEnv, alice.id)
+		const warmed = await accountSigner(testEnv, alice.id)
+		const otherEnv = { ...testEnv }
+		const second = await accountSigner(otherEnv, alice.id)
+		expect(second).not.toBe(warmed)
+		expect(second.publicKeyBase64).toBe(warmed.publicKeyBase64)
+	})
+
+	it('同一 env 的 CRED_KEY 轮换会让已有热缓存失效并 fail closed', async () => {
+		const alice = await seedAccount('cache-cred-rotation')
+		await ensureAccountKey(testEnv, alice.id)
+		const warmed = await accountSigner(testEnv, alice.id)
+		const rotated = { ...testEnv, CRED_KEY: 'rotated-credential-secret' }
+		// 缓存里是 CRED_KEY 摘要而不是原文；换了 secret 必须重新派生并解密失败。
+		await expect(accountSigner(rotated, alice.id)).rejects.toThrow('账号签名密钥不可用')
+		// 失败不能污染原 env 的缓存，原 secret 仍可继续命中。
+		expect(await accountSigner(testEnv, alice.id)).toBe(warmed)
+	})
+
 	it('CRED_KEY 缺失即拒绝，即使 RELAY_KEY 和全局签名 secret 都存在也不回退', async () => {
 		const account = await seedAccount()
 		const noCredentialSecret = { ...testEnv, CRED_KEY: ' ', RELAY_KEY: 'shared-and-public-relay-key' }

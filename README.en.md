@@ -190,7 +190,7 @@ Native `RegisterPk` has no Key field, so "sign in and bind first" is mandatory, 
 
 In isolation mode, device ownership is written only after password login or a valid `currentUser` Bearer check: a missing peer ID or uuid still logs in (usable as a controller) but never binds; an invalid non-empty id/uuid returns 400; a device bound to another account returns 403 without issuing a new session; a new uuid from the same account migrates ownership. Valid peer IDs are 2–64 chars of `[A-Za-z0-9_-]`; uuid is trimmed to 1–128 chars. For a device to punch, be punched by its account, obtain signatures or appear in the console list, `account_devices` must have the peer_id binding and its uuid must match the current registration. Compatibility mode never writes `account_devices`, and the old `client_devices` behavior of allowing the same ID across accounts is unchanged.
 
-For WebRTC, additionally set `enable-webrtc = 'Y'` on the controlled side (`%APPDATA%\RustDesk\config\RustDesk2.toml` on Windows). It defaults to `N` on non-`rustdesk.com` domains.
+For WebRTC, additionally enable `enable-webrtc` on the controlled side (prefer the UI toggle). It is a LocalConfig written by the UI process — on Windows it lives under `[options]` in `%APPDATA%\RustDesk\config\RustDesk_local.toml` (`enable-webrtc = 'Y'`), **not** `RustDesk2.toml`. It defaults to `N` on non-`rustdesk.com` domains.
 
 The controlled side shows **"Ready"** when registered. Logs: `npm run tail`.
 

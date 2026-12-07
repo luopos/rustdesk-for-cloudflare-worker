@@ -190,7 +190,7 @@ RustDesk → 设置 → 网络 → 解锁高级网络设置：
 
 隔离模式只在密码登录或 `currentUser` 的 Bearer 校验成功后写入设备归属：缺 peer ID 或 uuid 仍可登录（控制端可用）但绝不绑定；非法非空 id/uuid 返回 400；跨账号已绑定返回 403 且不签发新会话；同账号上报新 uuid 会迁移归属。合法 peer ID 为 2–64 位 `[A-Za-z0-9_-]`，uuid trim 后 1–128 字符。设备要参与 punch/被 punch/拿签名/出现在列表，还需 `account_devices` 里存在 peer_id 绑定且绑定 uuid 与本次注册一致。兼容模式完全不写 `account_devices`，旧 `client_devices` 的多账号同 ID 行为保持不变。
 
-想走 WebRTC，还要在被控端加 `enable-webrtc = 'Y'`（Windows 在 `%APPDATA%\RustDesk\config\RustDesk2.toml`）。非 `rustdesk.com` 域名下它默认是 `N`。
+想走 WebRTC，还要在被控端打开 `enable-webrtc`（优先用设置界面的开关）。它属于 UI 进程维护的 LocalConfig，Windows 下写在 `%APPDATA%\RustDesk\config\RustDesk_local.toml` 的 `[options]` 段（`enable-webrtc = 'Y'`），**不在** `RustDesk2.toml`。非 `rustdesk.com` 域名下它默认是 `N`。
 
 被控端显示 **"就绪"** 即注册成功。服务端日志：`npm run tail`。
 
@@ -232,6 +232,7 @@ RustDesk → 设置 → 网络 → 解锁高级网络设置：
 | 能上线但一连就断 | 隔离模式：两端是否都用同一账号的个人 Key、该账号是否已绑定本机？跨账号会得到 `license mismatch` / `relay authentication failed`。兼容模式：两端 Key 必须与 `config.json` 的 `key` 一致。看 `npm run tail` |
 | 网页说浏览器不支持 | 页面没有 WebRTC/WebCodecs —— 换 Chrome/Edge 111+，或跳出微信/QQ 内置 WebView |
 | 一直走中继，从不 P2P | `enable-webrtc` 还是 `N`，或两端都是对称 NAT。界面上的路径标签会告诉你是哪种 |
+| 局域网两台设备互联很慢、一直「正在连接」 | Workers 没有 UDP、也拿不到客户端真实源端口，**原生 TCP/UDP 打洞在这里做不到**；局域网唯一 P2P 路径是 WebRTC（两端开 `enable-webrtc`，ICE 会自己发现 `192.168.x.x`）。优先在 `RustDesk_local.toml` 里关掉 wss 下无效的 `enable-udp-punch`/`enable-tcp-punch`/`enable-ipv6-punch`（设 N），保留 `enable-webrtc='Y'`；服务端 `PUNCH_SIGNAL_TIMEOUT_MS` 只回收僵死的 signalling 路由，不会提前触发客户端回退。要真正的 LAN 千兆直连只能在局域网内部署原生 hbbs/hbbr，详见 [docs/DEPLOYMENT.md §10](docs/DEPLOYMENT.md) |
 | 中国大陆连不上 | 必须绑自己的域名（`workers.dev` 被屏蔽）；保持 `locationHint: "apac"` 并实测 ISP 线路 |
 | 突然全部连不上 | 免费额度用尽，每天 UTC 0 点（北京 8 点）恢复 |
 

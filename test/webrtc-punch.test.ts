@@ -1,5 +1,5 @@
 import { env } from 'cloudflare:workers'
-import { reset } from 'cloudflare:test'
+import { reset, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test'
 import { afterEach, describe, expect, it } from 'vitest'
 import * as rendezvous from '../src/rendezvous'
 
@@ -166,6 +166,38 @@ afterEach(async () => {
 })
 
 describe('WebRTC hole punch signalling', () => {
+	it('punch 后把 alarm 改到 signalling 上限，到期关闭 4008', async () => {
+		const workerEnv = env as typeof env & { PUNCH_SIGNAL_TIMEOUT_MS?: string }
+		const original = workerEnv.PUNCH_SIGNAL_TIMEOUT_MS
+		Object.assign(workerEnv, { PUNCH_SIGNAL_TIMEOUT_MS: '15000' })
+		try {
+			const stub = hbbsStub()
+			const { controller } = await startWebrtcPunch()
+
+			// 注册时先按 PENDING_CONNECTION_TIMEOUT_MS 排的 alarm，punch 后必须改期，
+			// 否则低于注册窗口的配置不会立即生效。
+			const alarmAt = await runInDurableObject(stub, async (_instance, state) => state.storage.getAlarm())
+			expect(alarmAt).not.toBeNull()
+			const remaining = (alarmAt as number) - Date.now()
+			expect(remaining).toBeGreaterThan(10_000)
+			expect(remaining).toBeLessThanOrEqual(15_000)
+
+			// 不真的等 15 秒：把 socket attachment 的 connectedAt 改到早已到期。
+			await runInDurableObject(stub, async (_instance, state) => {
+				for (const socket of state.getWebSockets()) {
+					const meta = socket.deserializeAttachment() as { kind?: string; connectedAt?: number } | null
+					if (meta?.kind === 'punch') {
+						socket.serializeAttachment({ ...meta, connectedAt: Date.now() - 15_000 })
+					}
+				}
+			})
+			expect(await runDurableObjectAlarm(stub)).toBe(true)
+			await expect(controller.closed).resolves.toBe(4008)
+		} finally {
+			Object.assign(workerEnv, { PUNCH_SIGNAL_TIMEOUT_MS: original })
+		}
+	})
+
 	it('把 SDP offer 原样转给被控端，并给出可解码的路由地址', async () => {
 		const { punchHole, routeAddr } = await startWebrtcPunch()
 
@@ -477,5 +509,99 @@ describe('IPv6 hole punch signalling', () => {
 		// 纯中继路径会立刻拿到 RelayResponse，不需要等被控端。
 		const reply = await receive(controller)
 		expect(reply.oneofKind).toBe('relayResponse')
+	})
+})
+
+describe('native punch request hardening', () => {
+	it('rejects malformed v6 and port fields before forwarding', async () => {
+		const stub = hbbsStub()
+		await register(stub, 'device-a')
+		const controller = await connect(stub)
+
+		send(controller, {
+			oneofKind: 'punchHoleRequest',
+			punchHoleRequest: rendezvous.PunchHoleRequest.create({
+				id: 'device-a',
+				licenceKey: RELAY_KEY,
+				socketAddrV6: new Uint8Array(7),
+			}),
+		})
+		let reply = await receive(controller)
+		expect(reply.oneofKind).toBe('punchHoleResponse')
+		if (reply.oneofKind === 'punchHoleResponse') {
+			expect(reply.punchHoleResponse.failure)
+				.toBe(rendezvous.PunchHoleResponse_Failure.OFFLINE)
+			expect(reply.punchHoleResponse.otherFailure).toBe('invalid punch parameters')
+		}
+
+		send(controller, {
+			oneofKind: 'punchHoleRequest',
+			punchHoleRequest: rendezvous.PunchHoleRequest.create({
+				id: 'device-a',
+				licenceKey: RELAY_KEY,
+				udpPort: 70000,
+			}),
+		})
+		reply = await receive(controller)
+		expect(reply.oneofKind).toBe('punchHoleResponse')
+		if (reply.oneofKind === 'punchHoleResponse') {
+			expect(reply.punchHoleResponse.otherFailure).toBe('invalid punch parameters')
+		}
+	})
+
+	it('brokers the native request_relay fallback with a target ticket', async () => {
+		const stub = hbbsStub()
+		const target = await register(stub, 'device-a')
+		const controller = await connect(stub)
+		const uuid = '11111111-2222-3333-4444-555555555555'
+
+		send(controller, {
+			oneofKind: 'requestRelay',
+			requestRelay: rendezvous.RequestRelay.create({
+				id: 'device-a',
+				uuid,
+				relayServer: 'relay.example.test',
+				secure: false,
+			}),
+		})
+
+		const reply = await receive(controller)
+		expect(reply.oneofKind).toBe('relayResponse')
+		if (reply.oneofKind !== 'relayResponse') return
+		expect(reply.relayResponse.uuid).toBe(uuid)
+		expect(reply.relayResponse.relayServer).toBe('relay.example.test')
+		expect(reply.relayResponse.refuseReason).toBe('')
+		// The controller gets a pk to verify the target; legacy mode keeps the
+		// historical empty signature but the routing still has to be complete.
+		expect(decodeMangledAddr(reply.relayResponse.socketAddr).port).toBeGreaterThan(0)
+
+		const forwarded = await receive(target)
+		expect(forwarded.oneofKind).toBe('requestRelay')
+		if (forwarded.oneofKind === 'requestRelay') {
+			expect(forwarded.requestRelay.uuid).toBe(uuid)
+			expect(forwarded.requestRelay.id).toBe('device-a')
+			expect(forwarded.requestRelay.secure).toBe(true)
+			expect(decodeMangledAddr(forwarded.requestRelay.socketAddr).port).toBeGreaterThan(0)
+		}
+	})
+
+	it('drops oversized ICE candidates', async () => {
+		const stub = hbbsStub()
+		await register(stub, 'device-a')
+		const controller = await connect(stub)
+		send(controller, {
+			oneofKind: 'iceCandidate',
+			iceCandidate: rendezvous.IceCandidate.create({
+				id: 'device-a',
+				candidate: 'x'.repeat(8193),
+			}),
+		})
+		// No reply and no crash; the next legitimate frame still works.
+		send(controller, {
+			oneofKind: 'registerPeer',
+			registerPeer: rendezvous.RegisterPeer.create({ id: 'device-a' }),
+		})
+		const reply = await receive(controller)
+		expect(reply.oneofKind).toBe('registerPeerResponse')
 	})
 })

@@ -33,6 +33,39 @@ describe('网页客户端', () => {
 		expect(html).toContain('id="remote-controls" disabled')
 		expect(html).toContain('id="shortcut-note"')
 		expect(html).toContain('本地显示只调整网页缩放')
+		// 手机触控板：开关、光标、左右键/拖动/滚动都在骨架里，且默认收起。
+		expect(html).toContain('id="touch-toggle"')
+		// 默认收起：光标层和控制条都带 hidden（属性顺序不固定，用正则兜）。
+		expect(html).toMatch(/<span id="touch-pointer"[^>]*\bhidden\b/)
+		expect(html).toMatch(/<div id="touch-controls"[^>]*\bhidden\b/)
+		for (const id of ['touch-left', 'touch-right', 'touch-drag', 'touch-scroll-up', 'touch-scroll-down', 'touch-keyboard', 'touch-close']) {
+			expect(html).toContain(`id="${id}"`)
+		}
+		expect(html).toContain('id="touch-drag"')
+		expect(html).toContain('aria-pressed="false"')
+		// 原生风格实体鼠标：左右键、滚轮纹理、可滑动圆弧移动区，工具键为图形。
+		expect(html).toContain('class="touch-mouse"')
+		expect(html).toContain('class="touch-wheel-grip"')
+		expect(html).toContain('id="touch-move"')
+		expect(html).toMatch(/<button id="touch-drag"[^>]*aria-label="锁定左键拖动"[^>]*><svg/)
+		expect(html).toMatch(/<span id="touch-pointer"[^>]*><svg/)
+		expect(html).not.toContain('#touch-pointer::before')
+		expect(html).toContain('#touch-controls.dragging #touch-left')
+		// 手机软键盘锚点：必须真实可聚焦（不能 hidden/display:none/readonly），
+		// 否则 iOS Safari 不会弹键盘；字号 16px 防止聚焦时页面缩放。
+		expect(html).toMatch(/<input id="remote-text"[^>]*type="text"/)
+		expect(html).not.toMatch(/<input id="remote-text"[^>]*\breadonly\b/)
+		expect(html).not.toMatch(/<input id="remote-text"[^>]*\bhidden\b/)
+		expect(html).toContain('#remote-text { position: absolute;')
+		expect(html).toContain('opacity: 0; border: 0;')
+		expect(html).toContain('font-size: 16px;')
+		// 锚点必须在 stage 内、sidebar 外，否则紧凑模式把它连同设备栏一起隐藏。
+		const stageStart = html.indexOf('id="stage"')
+		const sidebarEnd = html.indexOf('</aside>')
+		expect(stageStart).toBeGreaterThan(sidebarEnd)
+		expect(html.indexOf('id="remote-text"')).toBeGreaterThan(stageStart)
+		// 触控板要吃掉浏览器自己的滚动和手势，否则拖动手指会滚页面。
+		expect(html).toContain('touch-action: none')
 		// 连接后切紧凑模式：设备栏和控制条隐藏，但页脚保留展开入口。
 		expect(html).toContain('#app.compact #sidebar')
 		expect(html).toContain('#app.compact #remote-controls')
@@ -60,6 +93,16 @@ describe('网页客户端', () => {
 		// esbuild 会把中文转成大写 \uXXXX，两种形态都认。
 		expect(js).toMatch(/展开面板|\\u5C55\\u5F00\\u9762\\u677F/i)
 		expect(js).toContain('compact')
+		// 触控板逻辑确实进了 bundle，不只是页面上的死按钮。
+		expect(js).toContain('touch-toggle')
+		expect(js).toContain('touchstart')
+		expect(js).toMatch(/触控板|\\u89E6\\u63A7\\u677F/i)
+		// 手机软键盘：bundle 里必须有隐藏 input 的 focus 和 seq 文本发送路径。
+		expect(js).toContain('remote-text')
+		expect(js).toContain('compositionend')
+		expect(js).toContain('oneofKind:"seq"')
+		// 输入框的 aria-label 属于页面骨架，不应要求它出现在 JS bundle 中。
+		expect(js).toContain('touch-keyboard')
 	})
 
 	it('bundle 的 URL 带内容指纹，换版本就是换 URL', async () => {

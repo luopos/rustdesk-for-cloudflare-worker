@@ -239,7 +239,9 @@ export class NativeRendezvous {
 				return
 			}
 			case 'onlineRequest': {
-				if (endpoint.kind !== 'tcp' || u.onlineRequest.peers.length > 1024) return
+				// Native clients send OnlineRequest to the UDP port below the
+				// rendezvous port; TCP and UDP are both legal for this query.
+				if (u.onlineRequest.peers.length > 1024) return
 				const states = new Uint8Array(Math.ceil(u.onlineRequest.peers.length / 8))
 				u.onlineRequest.peers.forEach((id, i) => { if (this.alive(id)) states[i >> 3] |= 1 << (7 - (i & 7)) })
 				this.send(endpoint, { oneofKind: 'onlineResponse', onlineResponse: rv.OnlineResponse.create({ states }) })
@@ -251,11 +253,27 @@ export class NativeRendezvous {
 
 export async function startNative(options: { host: string; port: number; secret: Uint8Array; relay: string; allowedIds?: Set<string> }) {
 	const { host, port, secret, relay, allowedIds } = options
-	if (!Number.isInteger(port) || port < 1025 || port > 65533) throw Error('Invalid native port')
+	if (!Number.isInteger(port) || port < 1026 || port > 65533) throw Error('Invalid native port')
 	if (!['127.0.0.1', '::1'].includes(host)) throw Error('Lab binds loopback only; deploy a reviewed public native service separately')
 	const core = new NativeRendezvous(secret, relay, allowedIds)
-	const udp = dgram.createSocket(host === '::1' ? 'udp6' : 'udp4')
+	const udpType = host === '::1' ? 'udp6' : 'udp4'
+	const udp = dgram.createSocket(udpType)
+	const natUdp = dgram.createSocket(udpType)
 	const sockets = new Set<net.Socket>()
+	const bindUdp = (socket: dgram.Socket, listenPort: number) => new Promise<void>((resolve, reject) => {
+		socket.once('error', reject)
+		socket.bind(listenPort, host, () => { socket.removeListener('error', reject); resolve() })
+	})
+	const serveUdp = (socket: dgram.Socket) => {
+		socket.on('message', (data, rinfo) => {
+			if (data.length > 8192) return
+			const endpoint: Endpoint = { key: `udp-${rinfo.address}:${rinfo.port}`, address: rinfo.address, port: rinfo.port, kind: 'udp', secure: false,
+				send(msg) { const bytes = rv.RendezvousMessage.toBinary(msg); if (bytes.length <= 8192) socket.send(bytes, rinfo.port, rinfo.address) } }
+			try { core.handle(rv.RendezvousMessage.fromBinary(data), endpoint) } catch { /* Invalid datagrams get no reflected response. */ }
+		})
+	}
+	serveUdp(udp)
+	serveUdp(natUdp)
 	let sequence = 0
 	const tcp = net.createServer(socket => {
 		if (sockets.size >= 128) { socket.destroy(); return }
@@ -280,10 +298,23 @@ export async function startNative(options: { host: string; port: number; secret:
 					if (first) {
 						first = false
 						const initial = rv.RendezvousMessage.fromBinary(frame)
-						// Fail closed: signalling is only accepted once KX has authenticated the
-						// client. Anything else on the first frame is not a native client.
-						if (initial.union.oneofKind !== 'keyExchange') { socket.destroy(); return }
-						handshake.receive(frame); secure = true; endpoint.secure = true; continue
+						if (initial.union.oneofKind === 'keyExchange') {
+							handshake.receive(frame); secure = true; endpoint.secure = true; continue
+						}
+						// Native clients deliberately send the plain TCP punch reply
+						// (rendezvous_mediator.rs:1228) and the LAN LocalAddr reply
+						// (:890) without KX, on one-shot sockets whose source port
+						// carries the punch. Requiring KX here rejected every real
+						// TCP punch. WebRTC answers are still gated on encryption.
+						const kind = initial.union.oneofKind
+						const answer = kind === 'punchHoleSent'
+							? initial.union.punchHoleSent.webrtcSdpAnswer
+							: kind === 'relayResponse'
+								? initial.union.relayResponse.webrtcSdpAnswer
+								: ''
+						if ((kind !== 'punchHoleSent' && kind !== 'localAddr' && kind !== 'relayResponse')
+							|| answer) { socket.destroy(); return }
+						core.handle(initial, endpoint); continue
 					}
 					if (secure) frame = handshake.open(frame)
 					if (!frame.length) { socket.write(encodeFrame(new Uint8Array())); continue }
@@ -294,22 +325,26 @@ export async function startNative(options: { host: string; port: number; secret:
 		socket.on('error', () => socket.destroy())
 		socket.on('close', () => sockets.delete(socket))
 	})
-	udp.on('message', (data, rinfo) => {
-		if (data.length > 8192) return
-		const endpoint: Endpoint = { key: `udp-${rinfo.address}:${rinfo.port}`, address: rinfo.address, port: rinfo.port, kind: 'udp', secure: false,
-			send(msg) { const bytes = rv.RendezvousMessage.toBinary(msg); if (bytes.length <= 8192) udp.send(bytes, rinfo.port, rinfo.address) } }
-		try { core.handle(rv.RendezvousMessage.fromBinary(data), endpoint) } catch { /* Invalid datagrams get no reflected response. */ }
-	})
-	await new Promise<void>((resolve, reject) => { udp.once('error', reject); udp.bind(port, host, () => { udp.removeListener('error', reject); resolve() }) })
+	try {
+		await bindUdp(udp, port)
+		// Native hbbs opens the UDP nat-test/online socket on port-1. Without it
+		// test_udp_uat() never gets an observed mapping and never starts UDP punch.
+		await bindUdp(natUdp, port - 1)
+	} catch (error) { udp.close(); natUdp.close(); throw error }
 	try {
 		await new Promise<void>((resolve, reject) => { tcp.once('error', reject); tcp.listen(port, host, () => { tcp.removeListener('error', reject); resolve() }) })
-	} catch (error) { udp.close(); throw error }
+	} catch (error) { udp.close(); natUdp.close(); throw error }
 	udp.on('error', error => console.error('native UDP error:', error.message))
+	natUdp.on('error', error => console.error('native nat-test UDP error:', error.message))
 	const cleanup = setInterval(() => core.cleanup(), 10_000)
 	return { core, async close() {
 		clearInterval(cleanup)
 		for (const socket of sockets) socket.destroy()
-		await Promise.all([new Promise<void>(resolve => tcp.close(() => resolve())), new Promise<void>(resolve => udp.close(() => resolve()))])
+		await Promise.all([
+			new Promise<void>(resolve => tcp.close(() => resolve())),
+			new Promise<void>(resolve => udp.close(() => resolve())),
+			new Promise<void>(resolve => natUdp.close(() => resolve())),
+		])
 	} }
 }
 

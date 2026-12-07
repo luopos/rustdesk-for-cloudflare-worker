@@ -285,16 +285,16 @@ async function allocateRelay(
 	uuid: string,
 	targetId: string,
 	targetUuid: string,
-): Promise<void> {
+): Promise<boolean> {
 	const rpc = stub as unknown as {
 		registerRelayAllocation(
 			accountId: string,
 			uuid: string,
 			targetId: string,
 			targetUuid: string,
-		): Promise<void>
+		): Promise<boolean>
 	}
-	await rpc.registerRelayAllocation(account.id, uuid, targetId, targetUuid)
+	return rpc.registerRelayAllocation(account.id, uuid, targetId, targetUuid)
 }
 
 async function assertSignedBy(
@@ -826,6 +826,140 @@ describe('online enumeration and the internal peers endpoint', () => {
 })
 
 describe('relay pairing is namespaced by account', () => {
+	for (const acceptorFirst of [false, true]) {
+		it(`pairs native tokenless endpoints with ${acceptorFirst ? 'acceptor' : 'controller'} arriving first`, async () => {
+			const alice = await seedAccount('relay-native')
+			await bind(alice, 'dev-a', UUID_A)
+			const stub = hbbrStub()
+			const uuid = `native-${crypto.randomUUID()}`
+			await allocateRelay(stub, alice, uuid, 'dev-a', UUID_A)
+			const controller = await connect(stub, '/ws/relay')
+			const acceptor = await connect(stub, '/ws/relay')
+			const first = acceptorFirst ? acceptor : controller
+			const second = acceptorFirst ? controller : acceptor
+			first.socket.send(relayRequest(uuid, alice.publicKey, acceptorFirst ? '' : 'dev-a'))
+			first.socket.send(new TextEncoder().encode('FIRST-BUFFERED'))
+			second.socket.send(relayRequest(uuid, alice.publicKey, acceptorFirst ? 'dev-a' : ''))
+			expect(new TextDecoder().decode(await second.next())).toBe('FIRST-BUFFERED')
+			second.socket.send(new TextEncoder().encode('REPLY'))
+			expect(new TextDecoder().decode(await first.next())).toBe('REPLY')
+
+			// Re-registering the same allocation must not replenish either role.
+			await allocateRelay(stub, alice, uuid, 'dev-a', UUID_A)
+			for (const id of ['dev-a', '']) {
+				const replay = await connect(stub, '/ws/relay')
+				replay.socket.send(relayRequest(uuid, alice.publicKey, id))
+				expect(await replay.closed).toBe(4001)
+			}
+		})
+	}
+
+	it('does not consume a valid ticket for a wrong target or explicit invalid token', async () => {
+		const alice = await seedAccount('relay-ticket-validation')
+		await bind(alice, 'dev-a', UUID_A)
+		await bind(alice, 'dev-other', UUID_A2)
+		const stub = hbbrStub()
+		const uuid = `validate-${crypto.randomUUID()}`
+		await allocateRelay(stub, alice, uuid, 'dev-a', UUID_A)
+		for (const [id, token] of [['dev-other', ''], ['dev-a', 'invalid-session-token']]) {
+			const rejected = await connect(stub, '/ws/relay')
+			rejected.socket.send(relayRequest(uuid, alice.publicKey, id!, token!))
+			expect(await rejected.closed).toBe(4001)
+		}
+		const controller = await connect(stub, '/ws/relay')
+		const acceptor = await connect(stub, '/ws/relay')
+		controller.socket.send(relayRequest(uuid, alice.publicKey, 'dev-a'))
+		acceptor.socket.send(relayRequest(uuid, alice.publicKey, ''))
+		controller.socket.send(new TextEncoder().encode('VALID-AFTER-REJECTION'))
+		expect(new TextDecoder().decode(await acceptor.next())).toBe('VALID-AFTER-REJECTION')
+	})
+
+	it('rejects ticket target changes and tickets issued before device rebinding', async () => {
+		const alice = await seedAccount('relay-rebind')
+		await bind(alice, 'dev-a', UUID_A)
+		await bind(alice, 'dev-other', UUID_A2)
+		const stub = hbbrStub()
+		const uuid = `rebind-${crypto.randomUUID()}`
+		await allocateRelay(stub, alice, uuid, 'dev-a', UUID_A)
+		expect(await allocateRelay(stub, alice, uuid, 'dev-other', UUID_A2)).toBe(false)
+		expect(await allocateRelay(stub, alice, uuid, 'dev-a', UUID_A2)).toBe(false)
+		await bind(alice, 'dev-a', UUID_A2)
+		for (const id of ['dev-a', '']) {
+			const rejected = await connect(stub, '/ws/relay')
+			rejected.socket.send(relayRequest(uuid, alice.publicKey, id))
+			expect(await rejected.closed).toBe(4001)
+		}
+	})
+
+	it('rebrokers a WebRTC relay fallback with a server-issued ticket', async () => {
+		const alice = await seedAccount('rtc-relay-fallback')
+		await bind(alice, 'dev-a', UUID_A)
+		const stub = hbbsStub()
+		const target = await register(stub, 'dev-a', UUID_A_RAW)
+		const controller = await connect(stub)
+		send(controller, punchRequest('dev-a', alice.publicKey, alice.token, {
+			webrtcSdpOffer: 'offer',
+		}))
+		const punch = await receive(target)
+		expect(punch.oneofKind).toBe('punchHole')
+		if (punch.oneofKind !== 'punchHole') throw new Error('missing punchHole')
+		const route = punch.punchHole.socketAddr
+
+		// The answerer reached its relay branch but lost the encrypted WebRTC
+		// answer. Native create_relay() dials hbbr with this self-issued uuid
+		// before the Worker can authorize it.
+		const racedUuid = `raced-${crypto.randomUUID()}`
+		const answerer = await connect(stub)
+		send(answerer, {
+			oneofKind: 'relayResponse',
+			relayResponse: rendezvous.RelayResponse.create({
+				socketAddr: route,
+				uuid: racedUuid,
+				relayServer: punch.punchHole.relayServer,
+				version: '1.5.3',
+			}),
+		})
+
+		const request = await receive(target)
+		expect(request.oneofKind).toBe('requestRelay')
+		if (request.oneofKind !== 'requestRelay') throw new Error('missing rebrokered RequestRelay')
+		const brokerUuid = request.requestRelay.uuid
+		expect(brokerUuid).not.toBe(racedUuid)
+		expect(request.requestRelay.relayServer).toBe(punch.punchHole.relayServer)
+
+		const reply = await receive(controller)
+		expect(reply.oneofKind).toBe('relayResponse')
+		if (reply.oneofKind !== 'relayResponse') throw new Error('missing fallback reply')
+		expect(reply.relayResponse.uuid).toBe(brokerUuid)
+
+		// The target's acknowledgement of our replacement uuid is a passthrough,
+		// not another fallback that would loop forever.
+		send(answerer, {
+			oneofKind: 'relayResponse',
+			relayResponse: rendezvous.RelayResponse.create({
+				socketAddr: route,
+				uuid: brokerUuid,
+				relayServer: punch.punchHole.relayServer,
+				version: '1.5.3',
+			}),
+		})
+		const acknowledgement = await receive(controller)
+		expect(acknowledgement.oneofKind).toBe('relayResponse')
+		if (acknowledgement.oneofKind === 'relayResponse') {
+			expect(acknowledgement.relayResponse.uuid).toBe(brokerUuid)
+		}
+		await expectNoFrame(target, 100)
+
+		// The replacement uuid must actually work at hbbr without a token.
+		const hbbr = hbbrStub()
+		const relayController = await connect(hbbr, '/ws/relay')
+		relayController.socket.send(relayRequest(brokerUuid, alice.publicKey, 'dev-a'))
+		const relayAcceptor = await connect(hbbr, '/ws/relay')
+		relayAcceptor.socket.send(relayRequest(brokerUuid, alice.publicKey, ''))
+		relayController.socket.send(new TextEncoder().encode('REBROKERED'))
+		expect(new TextDecoder().decode(await relayAcceptor.next())).toBe('REBROKERED')
+	})
+
 	it('never pairs the same uuid across accounts and keeps frames isolated', async () => {
 		const alice = await seedAccount('relay-alice')
 		const bob = await seedAccount('relay-bob')

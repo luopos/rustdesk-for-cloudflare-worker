@@ -6,6 +6,7 @@ import { findSessionUser } from './db'
 import { getServerSigner, type ServerSigner } from './signing'
 import {
 	accountSigner,
+	ensureAccountKey,
 	findAccountByPublicKey,
 	findDeviceAccount,
 	listAccountPeerIds,
@@ -41,6 +42,7 @@ type RendezvousPayload =
 	| { punchHoleResponse: rendezvous.PunchHoleResponse }
 	| { requestRelay: rendezvous.RequestRelay }
 	| { relayResponse: rendezvous.RelayResponse }
+	| { testNatResponse: rendezvous.TestNatResponse }
 	| { iceCandidate: rendezvous.IceCandidate }
 	| { onlineResponse: rendezvous.OnlineResponse }
 
@@ -107,6 +109,9 @@ interface HbbrRelayAllocation {
 	targetId: string
 	targetUuid: string
 	createdAt: number
+	/** One tokenless native endpoint may claim each role before the ticket expires. */
+	initiatorUsed?: boolean
+	acceptorUsed?: boolean
 }
 
 interface HbbsSession {
@@ -159,6 +164,12 @@ interface PunchSocketAttachment {
 	accountId?: string
 	/** Console user authenticated from the upgrade cookie, if any. */
 	authenticatedUserId?: string
+	/**
+	 * Server-brokered relay uuid for a WebRTC answer that fell back to relay.
+	 * The target self-generates a uuid before the Worker can authorize it; this
+	 * marker makes the second RelayResponse a passthrough instead of re-brokering.
+	 */
+	relayBrokerUuid?: string
 }
 
 interface SessionSocketAttachment {
@@ -194,6 +205,8 @@ interface PunchRoute {
 	/** Account that owns the punch; empty in legacy mode. */
 	accountId: string
 	createdAt: number
+	/** Server-brokered uuid replacing a target-generated relay uuid. */
+	relayBrokerUuid?: string
 }
 
 /**
@@ -238,10 +251,14 @@ const HBBS_KEEP_ALIVE_SECONDS = 90
 const HBBS_HEARTBEAT_INTERVAL_MS = 30_000
 const HEARTBEAT_FRAME = new ArrayBuffer(0)
 const ORIGIN_STORAGE_KEY = 'hbbs.origin'
-// A punch socket has to outlive the whole ICE trickle + DTLS handshake, which is
-// far longer than the registration window but still bounded: nothing legitimate
-// stays on it once the media path is up.
-const PUNCH_SIGNAL_TIMEOUT_MS = 120_000
+// A punch socket only carries signalling (SDP/ICE/relay coordination), not
+// media. Bound how long it may live after a punch starts so dead attempts do
+// not keep stale routes indefinitely. This does NOT decide when a client gives
+// up on WebRTC: native request_relay / 4008 fallback and the web client's 25s
+// budget use client-side timers. 120s is the safe ceiling; the default is
+// shorter to reclaim signalling sockets sooner.
+const MAX_PUNCH_SIGNAL_TIMEOUT_MS = 120_000
+const DEFAULT_PUNCH_SIGNAL_TIMEOUT_MS = 45_000
 const MAX_PUNCH_ROUTES = 512
 // A relay allocation only has to outlive the target's RequestRelay -> RelayResponse
 // round trip. Keeping a small bounded map lets us validate native acks without
@@ -413,6 +430,20 @@ function bytesToHex(bytes: Uint8Array): string {
 		hex += byte.toString(16).padStart(2, '0')
 	}
 	return hex
+}
+
+/**
+ * `socket_addr_v6` is an `AddrMangle` v6 payload: one IPv6 address plus a
+ * little-endian u16 port. Anything else would be echoed back to the controller
+ * verbatim, so reject it at the door instead of letting a malformed blob travel.
+ */
+function isValidSocketAddrV6(bytes: Uint8Array): boolean {
+	return bytes.length === 0 || bytes.length === 18
+}
+
+/** The native proto uses int32 for ports; only 0..65535 can reach a socket. */
+function isValidPunchPort(port: number): boolean {
+	return Number.isInteger(port) && port >= 0 && port <= 65535
 }
 
 function accountIsolationEnabled(env: WorkerEnv): boolean {
@@ -675,13 +706,26 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 		uuid: string,
 		targetId: string,
 		targetUuid: string,
-	): Promise<void> {
+	): Promise<boolean> {
 		if (!accountId || !isValidRelayUuid(uuid)
 			|| !isValidPeerId(targetId) || !targetUuid) {
-			throw new Error('invalid relay allocation')
+			return false
 		}
 		const key = relaySessionKey(accountId, uuid)
-		await this.withRelayAllocations((allocations) => {
+		return this.withRelayAllocations((allocations) => {
+			const existing = allocations.get(key)
+			if (existing) {
+				// A retry of the same pairing is idempotent, but a live ticket
+				// must never be rebound to a different tenant/device or have
+				// its clock reset to hand both roles out a second time.
+				if (existing.accountId !== accountId
+					|| existing.uuid !== uuid
+					|| existing.targetId !== targetId
+					|| existing.targetUuid !== targetUuid) {
+					return false
+				}
+				return true
+			}
 			while (allocations.size >= MAX_RELAY_ALLOCATIONS) {
 				const oldest = allocations.keys().next().value
 				if (oldest === undefined) break
@@ -693,11 +737,20 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 				targetId,
 				targetUuid,
 				createdAt: Date.now(),
+				initiatorUsed: false,
+				acceptorUsed: false,
 			})
+			return true
 		})
 	}
 
-	private async takeRelayAllocation(key: string): Promise<HbbrRelayAllocation | null> {
+	/**
+	 * Read a live ticket without consuming it. Callers must finish every other
+	 * check (account, target, binding, role capacity) before calling
+	 * `consumeRelayAllocation`, so a malformed or late request cannot burn a
+	 * role that a legitimate endpoint still needs.
+	 */
+	private async peekRelayAllocation(key: string): Promise<HbbrRelayAllocation | null> {
 		return this.withRelayAllocations((allocations) => {
 			const allocation = allocations.get(key)
 			if (!allocation) return null
@@ -705,9 +758,27 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 				allocations.delete(key)
 				return null
 			}
-			// One native acceptor only.
-			allocations.delete(key)
-			return allocation
+			return { ...allocation }
+		})
+	}
+
+	/** Atomically claim one role of a ticket. Returns false if already consumed. */
+	private async consumeRelayAllocation(
+		key: string,
+		role: 'initiator' | 'acceptor',
+	): Promise<boolean> {
+		return this.withRelayAllocations((allocations) => {
+			const allocation = allocations.get(key)
+			if (!allocation || Date.now() - allocation.createdAt >= RELAY_ALLOCATION_TTL_MS) {
+				allocations.delete(key)
+				return false
+			}
+			const used = role === 'initiator' ? 'initiatorUsed' : 'acceptorUsed'
+			if (allocation[used]) return false
+			allocation[used] = true
+			// Keep the ticket (and its other role flag) until the original TTL so
+			// a replay cannot re-register the uuid to reset a consumed role.
+			return true
 		})
 	}
 
@@ -971,10 +1042,31 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 			return
 		}
 
+		const relayId = req.uuid.trim()
+		if (!relayId) {
+			logEvent('relay rejected because uuid is missing')
+			closeSocket(socket, 4003, 'relay uuid missing')
+			return
+		}
+		if (!isValidRelayUuid(relayId)) {
+			logEvent('relay rejected because uuid is malformed')
+			closeSocket(socket, 4003, 'relay uuid malformed')
+			return
+		}
+
 		let accountId = ''
 		let controller = false
 		let authenticatedUserId = existing?.authenticatedUserId ?? ''
-		if (accountIsolationEnabled(this.env)) {
+		// A native endpoint presents neither a cookie nor a token on its
+		// create_relay() socket (reference/client.rs create_relay). The hbbs-
+		// issued ticket is what proves the pairing was brokered. Set the role
+		// only once every other check passes so a rejected/late request cannot
+		// burn a role a legitimate endpoint still needs.
+		let ticketRole: 'initiator' | 'acceptor' | null = null
+		let ticketTargetUuid = ''
+		const isolation = accountIsolationEnabled(this.env)
+
+		if (isolation) {
 			// Account isolation replaces the shared RELAY_KEY entirely. A global
 			// key must never be accepted as a fallback here, otherwise one leaked
 			// deployment secret re-opens every tenant's relay.
@@ -989,23 +1081,56 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 			// leave it empty. The shape therefore identifies the role, not the
 			// connection order, which also closes the first-connection race.
 			controller = req.id.trim().length > 0
+			// Namespacing the pairing key is what makes the same uuid in two
+			// accounts two different sessions. Without it, account B could join
+			// account A's half-open pairing and read its frames.
+			const sessionKey = relaySessionKey(accountId, relayId)
+
 			if (controller) {
 				const cookieUserId = existing?.authenticatedUserId ?? ''
 				const tokenUserId = req.token
 					? await resolveAuthenticatedUserId(this.env, req.token)
 					: ''
-				if (cookieUserId !== accountId && tokenUserId !== accountId) {
-					logEvent('relay authentication failed', {
-						reason: 'controller has no valid account session',
-					})
-					closeSocket(socket, 4001, 'unauthorized')
-					return
+				const hasCookie = cookieUserId === accountId
+				const hasToken = tokenUserId === accountId
+
+				if (!hasCookie && !hasToken) {
+					// An explicit but invalid token is never a reason to fall
+					// back to a ticket: that would turn a failed credential
+					// check into an authorization downgrade.
+					if (req.token) {
+						logEvent('relay authentication failed', { reason: 'controller token invalid' })
+						closeSocket(socket, 4001, 'unauthorized')
+						return
+					}
+					let ticket: HbbrRelayAllocation | null
+					try {
+						ticket = await this.peekRelayAllocation(sessionKey)
+					} catch (error) {
+						logEvent('relay allocation lookup failed', {
+							error: error instanceof Error ? error.message : String(error),
+						})
+						closeSocket(socket, 1011, 'relay allocation failed')
+						return
+					}
+					if (!ticket || ticket.accountId !== accountId
+						|| ticket.targetId !== req.id.trim() || ticket.initiatorUsed) {
+						logEvent('relay authentication failed', {
+							reason: 'controller has no valid account session',
+						})
+						closeSocket(socket, 4001, 'unauthorized')
+						return
+					}
+					ticketRole = 'initiator'
+					ticketTargetUuid = ticket.targetUuid
+				} else {
+					authenticatedUserId = cookieUserId || tokenUserId
 				}
-				authenticatedUserId = cookieUserId || tokenUserId
 
 				// The controller names the peer it wants to reach. If that peer
 				// is bound to another tenant, the account key does not authorize
-				// it. Unbound ids remain acceptable for guest controllers.
+				// it. Unbound ids remain acceptable for cookie/token controllers,
+				// but a ticket is tied to a concrete device and must match it.
 				const peerId = req.id.trim()
 				const lookup = await lookupDeviceBinding(this.env, peerId)
 				if (lookup.status === 'error') {
@@ -1024,6 +1149,59 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 					closeSocket(socket, 4001, 'unauthorized')
 					return
 				}
+				if (ticketRole === 'initiator'
+					&& (lookup.status !== 'found' || lookup.binding.uuid !== ticketTargetUuid)) {
+					logEvent('relay authentication failed', {
+						reason: 'relay ticket target mismatch',
+						peerId,
+					})
+					closeSocket(socket, 4001, 'unauthorized')
+					return
+				}
+			} else {
+				let ticket: HbbrRelayAllocation | null
+				try {
+					ticket = await this.peekRelayAllocation(sessionKey)
+				} catch (error) {
+					logEvent('relay allocation lookup failed', {
+						error: error instanceof Error ? error.message : String(error),
+					})
+					closeSocket(socket, 1011, 'relay allocation failed')
+					return
+				}
+				if (!ticket || ticket.accountId !== accountId
+					|| ticket.uuid !== relayId || ticket.acceptorUsed) {
+					logEvent('relay authentication failed', {
+						reason: 'acceptor has no relay ticket',
+					})
+					closeSocket(socket, 4001, 'unauthorized')
+					return
+				}
+				// A ticket is bound to the device that was online when hbbs
+				// issued it. If that peer id has since been rebound to another
+				// uuid, the old acceptor must not be allowed to claim the
+				// relay session.
+				const ticketTarget = await lookupDeviceBinding(this.env, ticket.targetId)
+				if (ticketTarget.status === 'error') {
+					logEvent('relay authentication failed', {
+						reason: 'peer binding lookup failed',
+						peerId: ticket.targetId,
+					})
+					closeSocket(socket, 1011, 'relay lookup failed')
+					return
+				}
+				if (ticketTarget.status !== 'found'
+					|| ticketTarget.binding.userId !== accountId
+					|| ticketTarget.binding.uuid !== ticket.targetUuid) {
+					logEvent('relay authentication failed', {
+						reason: 'relay ticket target mismatch',
+						peerId: ticket.targetId,
+					})
+					closeSocket(socket, 4001, 'unauthorized')
+					return
+				}
+				ticketRole = 'acceptor'
+				ticketTargetUuid = ticket.targetUuid
 			}
 		} else {
 			const relayKey = resolveRelayKey(this.env.RELAY_KEY)
@@ -1039,74 +1217,55 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 			}
 		}
 
-		const relayId = req.uuid.trim()
-		if (!relayId) {
-			logEvent('relay rejected because uuid is missing')
-			closeSocket(socket, 4003, 'relay uuid missing')
-			return
-		}
-		if (!isValidRelayUuid(relayId)) {
-			logEvent('relay rejected because uuid is malformed')
-			closeSocket(socket, 4003, 'relay uuid malformed')
-			return
-		}
-
 		// Namespacing the pairing key is what makes the same uuid in two
 		// accounts two different sessions. Without it, account B could join
 		// account A's half-open pairing and read its frames.
 		const sessionKey = relaySessionKey(accountId, relayId)
-		if (accountIsolationEnabled(this.env) && !controller) {
-			// The native acceptor cannot present a token. The one-shot ticket
-			// registered by hbbs proves the controller was authenticated and the
-			// uuid was brokered for a bound target in this account.
-			let ticket: HbbrRelayAllocation | null
-			try {
-				ticket = await this.takeRelayAllocation(sessionKey)
-			} catch (error) {
-				logEvent('relay allocation lookup failed', {
-					error: error instanceof Error ? error.message : String(error),
-				})
-				closeSocket(socket, 1011, 'relay allocation failed')
-				return
-			}
-			if (!ticket || ticket.accountId !== accountId || ticket.uuid !== relayId) {
-				logEvent('relay authentication failed', {
-					reason: 'acceptor has no relay ticket',
-				})
-				closeSocket(socket, 4001, 'unauthorized')
-				return
-			}
-		}
 
 		const session = this.getOrCreateSession(sessionKey)
 		this.pruneSessionEndpoints(session)
 
 		let role: RelayEndpointRole
-		if (accountIsolationEnabled(this.env)) {
-			if (controller) {
-				if (session.initiator) {
-					closeSocket(socket, 4002, 'relay session is full')
-					return
-				}
-				role = 'initiator'
-				session.initiator = socket
-			} else {
-				if (session.acceptor) {
-					closeSocket(socket, 4002, 'relay session is full')
-					return
-				}
-				role = 'acceptor'
-				session.acceptor = socket
+		if (isolation) {
+			if ((controller && session.initiator) || (!controller && session.acceptor)) {
+				closeSocket(socket, 4002, 'relay session is full')
+				return
 			}
+			role = controller ? 'initiator' : 'acceptor'
 		} else if (!session.initiator) {
 			role = 'initiator'
-			session.initiator = socket
 		} else if (!session.acceptor) {
 			role = 'acceptor'
-			session.acceptor = socket
 		} else {
 			closeSocket(socket, 4002, 'relay session is full')
 			return
+		}
+
+		// Every check has passed and the role is free. Claim the ticket role
+		// atomically; a concurrent/replayed socket reaching this point for the
+		// same role will be rejected rather than pairing twice.
+		if (ticketRole) {
+			let claimed: boolean
+			try {
+				claimed = await this.consumeRelayAllocation(sessionKey, ticketRole)
+			} catch (error) {
+				logEvent('relay allocation consume failed', {
+					error: error instanceof Error ? error.message : String(error),
+				})
+				closeSocket(socket, 1011, 'relay allocation failed')
+				return
+			}
+			if (!claimed) {
+				logEvent('relay authentication failed', { reason: 'relay ticket already used' })
+				closeSocket(socket, 4001, 'unauthorized')
+				return
+			}
+		}
+
+		if (role === 'initiator') {
+			session.initiator = socket
+		} else {
+			session.acceptor = socket
 		}
 
 		const connectedAt = Date.now()
@@ -1535,6 +1694,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 					targetUuid: meta.targetUuid ?? '',
 					accountId: meta.accountId ?? '',
 					createdAt: meta.connectedAt,
+					relayBrokerUuid: meta.relayBrokerUuid,
 				})
 				continue
 			}
@@ -1740,6 +1900,9 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			case 'punchHoleRequest':
 				await this.handlePunchHoleRequest(msg.union.punchHoleRequest, ws)
 				break
+			case 'requestRelay':
+				await this.handleRelayRequest(msg.union.requestRelay, ws)
+				break
 			case 'punchHoleSent':
 				await this.handlePunchHoleSent(msg.union.punchHoleSent, ws)
 				break
@@ -1748,6 +1911,16 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 				break
 			case 'relayResponse':
 				await this.handleRelayResponse(msg.union.relayResponse, ws)
+				break
+			case 'testNatRequest':
+				// A Worker cannot observe the client's UDP source port, and a
+				// fabricated one would make the native UDP punch advertise a
+				// mapping the peer can never reach. Answering 0 closes the wait
+				// immediately so the client goes to WebRTC/relay instead of
+				// retrying a UDP NAT test that can never succeed here.
+				this.sendRendezvous({
+					testNatResponse: rendezvous.TestNatResponse.create({ port: 0 }),
+				}, ws)
 				break
 			default:
 				// Clients also send messages this worker does not implement
@@ -1800,7 +1973,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 				continue
 			}
 			if (meta?.kind === 'punch') {
-				if (meta.connectedAt + PUNCH_SIGNAL_TIMEOUT_MS <= now) {
+				if (meta.connectedAt + this.punchSignalTimeoutMs <= now) {
 					this.punchRoutes.delete(meta.addrHex)
 					closeSocket(socket, 4008, 'punch signalling timeout')
 				}
@@ -1861,6 +2034,13 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		// relay branch (`use_ws()` makes `relay` true no matter what we send), and
 		// `create_relay()` piggybacks `webrtc_sdp_answer` on the response.
 		const route = this.routeFor(res.socketAddr)
+		if (route && !isValidSocketAddrV6(res.socketAddrV6)) {
+			logEvent('relay response rejected', {
+				reason: 'malformed v6 address',
+				addrV6Bytes: res.socketAddrV6.length,
+			})
+			return
+		}
 		if (route) {
 			const answererId = res.union?.oneofKind === 'id' ? res.union.id.trim() : ''
 			if (isolation && !this.validateTargetResponse(route, socket, answererId)) {
@@ -1922,7 +2102,13 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 				return
 			}
 
-			// No answer: the target declined WebRTC. Fall through to the relay.
+			if (isolation) {
+				await this.rebrokerRelayWithoutAnswer(route, res, pk)
+				return
+			}
+
+			// No answer in legacy mode: the target declined WebRTC. Fall through
+			// to the relay with the uuid it generated.
 			this.sendRendezvous({
 				relayResponse: rendezvous.RelayResponse.create({
 					uuid: res.uuid,
@@ -1974,6 +2160,158 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		// `socket_addr` is the random blob we put in that request, which is not a
 		// punch route, so there is nothing to forward.
 		logEvent('relay response received', { version: res.version })
+	}
+
+	/**
+	 * Account-isolated WebRTC answers can arrive with no SDP answer because the
+	 * answerer's encrypted relay handshake failed. In that case the target has
+	 * already invented a uuid and dialled hbbr before the Worker could issue a
+	 * ticket, so its uuid can never pass relay admission. Re-broker the fallback
+	 * with a server-issued uuid and a real ticket instead of forwarding the
+	 * unusable one.
+	 */
+	private async rebrokerRelayWithoutAnswer(
+		route: PunchRoute,
+		res: rendezvous.RelayResponse,
+		pk: Uint8Array,
+	): Promise<void> {
+		const forward = (uuid: string, broker: 'passthrough' | 'server-issued') => {
+			this.sendRendezvous({
+				relayResponse: rendezvous.RelayResponse.create({
+					uuid,
+					relayServer: res.relayServer,
+					version: res.version,
+					union: { oneofKind: 'pk', pk },
+				}),
+			}, route.socket)
+			logEvent('relay answer relayed without webrtc', {
+				peerId: route.targetId,
+				uuid,
+				accountId: route.accountId,
+				broker,
+			})
+		}
+
+		// This is the target's acknowledgement of our RequestRelay, not a new
+		// WebRTC fallback. Forward it exactly once and stop; otherwise the same
+		// route would be re-brokered forever.
+		if (route.relayBrokerUuid) {
+			forward(res.uuid || route.relayBrokerUuid, 'passthrough')
+			return
+		}
+
+		const binding = await lookupDeviceBinding(this.env, route.targetId)
+		if (binding.status !== 'found'
+			|| binding.binding.userId !== route.accountId
+			|| (route.targetUuid && binding.binding.uuid !== route.targetUuid)) {
+			logEvent('relay answer rejected', {
+				reason: 'relay ticket target mismatch',
+				peerId: route.targetId,
+			})
+			this.sendPunchFailure(
+				route.socket,
+				'relay ticket target mismatch',
+				rendezvous.PunchHoleResponse_Failure.OFFLINE,
+			)
+			return
+		}
+		const target = this.sessions.get(route.targetId)
+		if (!target || target.accountId !== route.accountId || !isOpen(target.socket)) {
+			logEvent('relay answer rejected', { reason: 'target offline', peerId: route.targetId })
+			this.sendPunchFailure(
+				route.socket,
+				'target connection closed',
+				rendezvous.PunchHoleResponse_Failure.OFFLINE,
+			)
+			return
+		}
+		const relayServer = res.relayServer.trim()
+			|| resolveRelayHost(
+				this.env.RELAY_SERVER_HOST,
+				this.env.HBBS_RELAY_URL,
+				this.origin,
+			)
+		if (!relayServer) {
+			logEvent('relay answer rejected', { reason: 'relay unavailable' })
+			this.sendPunchFailure(
+				route.socket,
+				'relay unavailable',
+				rendezvous.PunchHoleResponse_Failure.OFFLINE,
+			)
+			return
+		}
+
+		const brokerUuid = crypto.randomUUID()
+		if (!isValidRelayUuid(brokerUuid)) {
+			logEvent('relay answer rejected', { reason: 'invalid brokered relay uuid' })
+			this.sendPunchFailure(
+				route.socket,
+				'relay allocation failed',
+				rendezvous.PunchHoleResponse_Failure.OFFLINE,
+			)
+			return
+		}
+
+		const hbbrObjId = this.env.HBBR.idFromName(RELAY_DO_NAME)
+		const hbbrStub = this.env.HBBR.get(hbbrObjId, {
+			locationHint: readLocationHint(this.env.DO_LOCATION_HINT),
+		})
+		this.ctx.waitUntil(hbbrStub.warmup().catch((error) => {
+			logEvent('relay warmup failed', {
+				error: error instanceof Error ? error.message : String(error),
+			})
+		}))
+		const registered = await this.registerRelayAllocation(
+			hbbrStub,
+			route.accountId,
+			brokerUuid,
+			route.targetId,
+			binding.binding.uuid,
+		)
+		if (!registered) {
+			logEvent('relay answer rejected', { reason: 'relay allocation failed' })
+			this.sendPunchFailure(
+				route.socket,
+				'relay allocation failed',
+				rendezvous.PunchHoleResponse_Failure.OFFLINE,
+			)
+			return
+		}
+
+		route.relayBrokerUuid = brokerUuid
+		const meta = readHbbsAttachment(route.socket)
+		if (meta?.kind === 'punch') {
+			route.socket.serializeAttachment({ ...meta, relayBrokerUuid: brokerUuid } satisfies PunchSocketAttachment)
+		}
+		const delivered = this.sendRendezvous({
+			requestRelay: rendezvous.RequestRelay.create({
+				socketAddr: res.socketAddr,
+				id: route.targetId,
+				uuid: brokerUuid,
+				relayServer,
+				secure: true,
+				licenceKey: await ensureAccountKey(this.env, route.accountId),
+			}),
+		}, target.socket)
+		if (!delivered) {
+			logEvent('relay answer rejected', {
+				reason: 'target connection closed',
+				peerId: route.targetId,
+			})
+			this.sendPunchFailure(
+				route.socket,
+				'target connection closed',
+				rendezvous.PunchHoleResponse_Failure.OFFLINE,
+			)
+			return
+		}
+		this.rememberRelayAllocation(brokerUuid, {
+			accountId: route.accountId,
+			targetId: route.targetId,
+			targetUuid: binding.binding.uuid,
+			createdAt: Date.now(),
+		})
+		forward(brokerUuid, 'server-issued')
 	}
 
 	handleRegisterPeer(req: rendezvous.RegisterPeer, socket: WebSocket): void {
@@ -2089,6 +2427,20 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			this.sendPunchFailure(socket, 'invalid target', rendezvous.PunchHoleResponse_Failure.ID_NOT_EXIST)
 			return
 		}
+		// Native clients fill these int32 fields from real sockets. A garbage
+		// value would either be echoed to the controller or forwarded to the
+		// target; neither side can do anything sane with it.
+		if (!isValidPunchPort(req.udpPort) || !isValidPunchPort(req.upnpPort)
+			|| !isValidSocketAddrV6(req.socketAddrV6)) {
+			logEvent('punch rejected', {
+				reason: 'malformed punch parameters',
+				udpPort: req.udpPort,
+				upnpPort: req.upnpPort,
+				addrV6Bytes: req.socketAddrV6.length,
+			})
+			this.sendPunchFailure(socket, 'invalid punch parameters', rendezvous.PunchHoleResponse_Failure.OFFLINE)
+			return
+		}
 
 		let targetUuid = ''
 		if (isolation) {
@@ -2179,7 +2531,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		// carry the offer, the answer and the trickled candidates between the two
 		// peers. Media then flows peer-to-peer and never touches the relay.
 		if (req.webrtcSdpOffer) {
-			this.handleWebrtcPunch(
+			await this.handleWebrtcPunch(
 				req,
 				socket,
 				targetId,
@@ -2200,7 +2552,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		// address is exactly what Cloudflare hides: the Worker sees the edge, not
 		// the client, and cannot see the client's source port at all.
 		if (req.socketAddrV6.length > 0) {
-			this.handleIpv6Punch(
+			await this.handleIpv6Punch(
 				req,
 				socket,
 				targetId,
@@ -2265,6 +2617,13 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			locationHint,
 			requesterColo: requester?.colo ?? '',
 			targetColo: onlineSession.colo,
+			// Makes the native request visible in logs even when Workers can
+			// only answer it with a relay: 0 means the client had no observed
+			// UDP mapping, >0 means it tried UDP punch and we must fall back.
+			requestedUdpPort: req.udpPort,
+			upnpPort: req.upnpPort,
+			forceRelay: req.forceRelay,
+			natType: req.natType,
 		})
 		const targetRequestSent = this.sendRendezvous({
 			requestRelay: rendezvous.RequestRelay.create({
@@ -2309,6 +2668,162 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 	}
 
 	/**
+	 * Native `Client::request_relay()` fallback.
+	 *
+	 * When WebRTC or every direct transport fails, the controller opens a fresh
+	 * TCP/WS connection, sends `RequestRelay{id, uuid, token}` and waits for a
+	 * `RelayResponse` before it dials the relay. The previous Worker ignored this
+	 * message, so a failed WebRTC attempt left the native client with no fallback
+	 * at all. Broker it with the same tenant checks and one-time ticket used by
+	 * the classic `PunchHoleRequest` relay path.
+	 */
+	private async handleRelayRequest(
+		req: rendezvous.RequestRelay,
+		socket: WebSocket,
+	): Promise<void> {
+		const refuse = (reason: string) => {
+			logEvent('native relay request rejected', { reason, targetId: req.id.trim() })
+			this.sendRendezvous({
+				relayResponse: rendezvous.RelayResponse.create({
+					uuid: req.uuid.trim(),
+					refuseReason: reason,
+				}),
+			}, socket)
+		}
+
+		const targetId = req.id.trim()
+		const uuid = req.uuid.trim()
+		if (!isValidPeerId(targetId) || !isValidRelayUuid(uuid)) {
+			refuse('invalid relay request')
+			return
+		}
+
+		const isolation = accountIsolationEnabled(this.env)
+		let accountId = ''
+		let accountKey = req.licenceKey.trim()
+		let targetUuid = ''
+		if (isolation) {
+			// Native controllers leave `licence_key` empty here and prove their
+			// identity with the access token instead. A console cookie on the
+			// upgrade is accepted as before.
+			accountId = await resolveAuthenticatedUserId(this.env, req.token)
+				|| this.socketAuthenticatedUserId(socket)
+			if (!accountId) {
+				refuse('authentication required')
+				return
+			}
+			const keyOwner = accountKey ? await findAccountByPublicKey(this.env, accountKey) : ''
+			if (keyOwner && keyOwner !== accountId) {
+				refuse('license mismatch')
+				return
+			}
+			const lookup = await lookupDeviceBinding(this.env, targetId)
+			if (lookup.status !== 'found'
+				|| lookup.binding.userId !== accountId
+				|| !lookup.binding.uuid) {
+				refuse('target not in account')
+				return
+			}
+			targetUuid = lookup.binding.uuid
+			accountKey = await ensureAccountKey(this.env, accountId)
+		}
+
+		const target = this.sessions.get(targetId)
+		if (!target || !isOpen(target.socket)) {
+			refuse('target not online')
+			return
+		}
+		if (isolation) {
+			if (target.accountId && target.accountId !== accountId) {
+				refuse('target not online')
+				return
+			}
+			if (target.uuid !== targetUuid) {
+				refuse('target not online')
+				return
+			}
+			this.adoptSessionTenant(target, accountId)
+		}
+
+		const relayHost = resolveRelayHost(
+			this.env.RELAY_SERVER_HOST,
+			this.env.HBBS_RELAY_URL,
+			this.origin,
+		)
+		if (!relayHost) {
+			refuse('relay unavailable')
+			return
+		}
+		const pk = await this.signedPeerPk(targetId, accountId)
+		if (isolation && pk.length === 0) {
+			refuse('account signature unavailable')
+			return
+		}
+
+		// The uuid in the controller's request is the one it will use when it
+		// dials hbbr. Register it before the target can answer so the acceptor
+		// ticket is already in place when its WebSocket arrives.
+		if (isolation) {
+			const hbbrObjId = this.env.HBBR.idFromName(RELAY_DO_NAME)
+			const hbbrStub = this.env.HBBR.get(hbbrObjId, {
+				locationHint: readLocationHint(this.env.DO_LOCATION_HINT),
+			})
+			this.ctx.waitUntil(hbbrStub.warmup().catch((error) => {
+				logEvent('relay warmup failed', {
+					error: error instanceof Error ? error.message : String(error),
+				})
+			}))
+			const registered = await this.registerRelayAllocation(
+				hbbrStub,
+				accountId,
+				uuid,
+				targetId,
+				targetUuid,
+			)
+			if (!registered) {
+				refuse('relay allocation failed')
+				return
+			}
+		}
+
+		const routeAddr = accountId
+			? randomRouteAddr()
+			: encodeMangledAddr(placeholderPunchIp(), randomPunchPort())
+		const delivered = this.sendRendezvous({
+			requestRelay: rendezvous.RequestRelay.create({
+				socketAddr: routeAddr,
+				id: targetId,
+				uuid,
+				relayServer: relayHost,
+				licenceKey: accountKey,
+				connType: req.connType,
+				secure: true,
+			}),
+		}, target.socket)
+		if (!delivered) {
+			refuse('target connection closed')
+			return
+		}
+
+		this.sendRendezvous({
+			relayResponse: rendezvous.RelayResponse.create({
+				socketAddr: routeAddr,
+				uuid,
+				relayServer: relayHost,
+				version: '1.4.3',
+				union: { oneofKind: 'pk', pk },
+			}),
+		}, socket)
+		logEvent('native relay request brokered', {
+			targetId,
+			uuid,
+			accountId,
+			requesterColo: this.getSessionForSocket(socket)?.colo ?? '',
+			targetColo: target.colo,
+		})
+	}
+
+	/**
 	 * Relay an SDP offer to the target and keep the controller's punch socket
 	 * alive for the answer.
 	 *
@@ -2319,7 +2834,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 	 * both echo the mangled address we put in `PunchHole.socket_addr`, so the
 	 * reply can be routed back with nothing but that value.
 	 */
-	private handleWebrtcPunch(
+	private async handleWebrtcPunch(
 		req: rendezvous.PunchHoleRequest,
 		socket: WebSocket,
 		targetId: string,
@@ -2327,7 +2842,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		accountId: string,
 		target: HbbsSession,
 		relayHost: string,
-	): void {
+	): Promise<void> {
 		if (this.punchRoutes.size >= MAX_PUNCH_ROUTES) {
 			this.sendPunchFailure(
 				socket,
@@ -2359,6 +2874,11 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			accountId,
 			authenticatedUserId,
 		} satisfies PunchSocketAttachment)
+
+		// The socket was 'pending' when it upgraded; reschedule from the
+		// registration deadline to the punch deadline so a timeout below
+		// PENDING_CONNECTION_TIMEOUT_MS takes effect immediately.
+		await this.reconcileAlarm()
 
 		// `force_relay` stays false on purpose. The target computes
 		// `webrtc_relay_only = ph.force_relay && !offer_declares_all_ice(...)`, so
@@ -2407,7 +2927,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 	 * `socket_addr` is still set, and still a placeholder: the target echoes it in
 	 * `PunchHoleSent` and that echo is the only correlation key we have.
 	 */
-	private handleIpv6Punch(
+	private async handleIpv6Punch(
 		req: rendezvous.PunchHoleRequest,
 		socket: WebSocket,
 		targetId: string,
@@ -2415,7 +2935,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		accountId: string,
 		target: HbbsSession,
 		relayHost: string,
-	): void {
+	): Promise<void> {
 		if (this.punchRoutes.size >= MAX_PUNCH_ROUTES) {
 			this.sendPunchFailure(
 				socket,
@@ -2447,6 +2967,11 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			accountId,
 			authenticatedUserId,
 		} satisfies PunchSocketAttachment)
+
+		// The socket was 'pending' when it upgraded; reschedule from the
+		// registration deadline to the punch deadline so a timeout below
+		// PENDING_CONNECTION_TIMEOUT_MS takes effect immediately.
+		await this.reconcileAlarm()
 
 		// `force_relay` is passed through rather than cleared: the target ANDs it
 		// into `relay`, and a controller that asked for a relay must get one. It
@@ -2491,6 +3016,15 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		const route = this.routeFor(phs.socketAddr)
 		if (!route) {
 			logEvent('punch hole sent without a route', { addrBytes: phs.socketAddr.length })
+			return
+		}
+		if (!isValidSocketAddrV6(phs.socketAddrV6)
+			|| phs.webrtcSdpAnswer.length > MAX_RENDEZVOUS_MESSAGE_BYTES) {
+			logEvent('punch hole sent rejected', {
+				reason: 'malformed answer parameters',
+				addrV6Bytes: phs.socketAddrV6.length,
+				answerBytes: phs.webrtcSdpAnswer.length,
+			})
 			return
 		}
 
@@ -2555,6 +3089,14 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		socket: WebSocket,
 	): Promise<void> {
 		if (!ice.candidate) {
+			return
+		}
+		// Native answerers keep candidates small; the lab uses the same cap.
+		if (ice.candidate.length > 8192) {
+			logEvent('ice candidate rejected', {
+				reason: 'candidate too large',
+				bytes: ice.candidate.length,
+			})
 			return
 		}
 
@@ -2795,14 +3337,24 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 					uuid: string,
 					targetId: string,
 					targetUuid: string,
-				) => Promise<void>
+				) => Promise<boolean>
 			}
 			if (typeof rpc.registerRelayAllocation !== 'function') {
 				logEvent('relay allocation rpc unavailable')
 				return false
 			}
-			await rpc.registerRelayAllocation(accountId, uuid, targetId, targetUuid)
-			return true
+			const registered = await rpc.registerRelayAllocation(
+				accountId,
+				uuid,
+				targetId,
+				targetUuid,
+			)
+			if (!registered) {
+				logEvent('relay allocation registration failed', {
+					error: 'conflict or invalid allocation',
+				})
+			}
+			return registered
 		} catch (error) {
 			logEvent('relay allocation registration failed', {
 				error: error instanceof Error ? error.message : String(error),
@@ -3177,6 +3729,16 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		)
 	}
 
+	/** 控制端 signalling 等待上限，可按部署环境收紧（下限 15s，上限 120s）。 */
+	private get punchSignalTimeoutMs(): number {
+		return readPositiveInteger(
+			this.env.PUNCH_SIGNAL_TIMEOUT_MS,
+			DEFAULT_PUNCH_SIGNAL_TIMEOUT_MS,
+			15_000,
+			MAX_PUNCH_SIGNAL_TIMEOUT_MS,
+		)
+	}
+
 	private sendHeartbeats(): void {
 		for (const session of this.sessions.values()) {
 			if (!isOpen(session.socket)) {
@@ -3214,7 +3776,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			if (meta.kind === 'pending') {
 				deadline = meta.connectedAt + PENDING_CONNECTION_TIMEOUT_MS
 			} else if (meta.kind === 'punch') {
-				deadline = meta.connectedAt + PUNCH_SIGNAL_TIMEOUT_MS
+				deadline = meta.connectedAt + this.punchSignalTimeoutMs
 			} else {
 				continue
 			}

@@ -174,6 +174,13 @@ describe('hbbs rendezvous', () => {
 			registerPeer: rendezvous.RegisterPeer.create({ id: 'device-a', serial: 1 }),
 		})
 
+		// Workers cannot observe the client's UDP source port, so the NAT test
+		// answers 0 instead of inviting a UDP punch that could never work.
+		const nat = await receive(client)
+		expect(nat.oneofKind).toBe('testNatResponse')
+		if (nat.oneofKind === 'testNatResponse') {
+			expect(nat.testNatResponse.port).toBe(0)
+		}
 		const reply = await receive(client)
 		expect(reply.oneofKind).toBe('registerPeerResponse')
 		if (reply.oneofKind === 'registerPeerResponse') {

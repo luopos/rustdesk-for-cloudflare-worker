@@ -105,6 +105,42 @@ class TcpClient {
 	close() { this.socket.destroy() }
 }
 
+/** Native TCP punch/LocalAddr replies are sent plaintext on a one-shot socket. */
+class PlainTcpClient {
+	readonly inbox: rv.RendezvousMessage[] = []
+	private decoder = new FrameDecoder(128 * 1024)
+	private socket!: net.Socket
+	async open(): Promise<void> {
+		this.socket = net.connect(PORT, HOST)
+		await new Promise<void>((resolve, reject) => {
+			this.socket.once('connect', () => resolve())
+			this.socket.once('error', reject)
+		})
+		let offer = false
+		this.socket.on('data', chunk => {
+			const bytes = typeof chunk === 'string' ? new TextEncoder().encode(chunk) : new Uint8Array(chunk)
+			for (const frame of this.decoder.push(bytes)) {
+				if (!offer) { offer = true; continue }
+				if (frame.length) this.inbox.push(rv.RendezvousMessage.fromBinary(frame))
+			}
+		})
+		await new Promise(r => setTimeout(r, 50))
+	}
+	send(message: rv.RendezvousMessage): void {
+		this.socket.write(encodeFrame(rv.RendezvousMessage.toBinary(message)))
+	}
+	async wait(kind: string, timeoutMs = 3000): Promise<rv.RendezvousMessage> {
+		const started = Date.now()
+		for (;;) {
+			const index = this.inbox.findIndex(m => m.union.oneofKind === kind)
+			if (index >= 0) return this.inbox.splice(index, 1)[0]
+			if (Date.now() - started > timeoutMs) throw new Error(`timeout waiting for ${kind}`)
+			await new Promise(r => setTimeout(r, 10))
+		}
+	}
+	close(): void { this.socket.destroy() }
+}
+
 function register(id: string, uuid: Uint8Array) {
 	return {
 		oneofKind: 'registerPk' as const,
@@ -219,6 +255,51 @@ describe('native rendezvous over a real loopback socket', () => {
 		if (reply.union.oneofKind !== 'testNatResponse') throw new Error('expected testNatResponse')
 		expect(reply.union.testNatResponse.port).toBe(localPort)
 		udp.close()
+	})
+
+	it('answers NAT test on the real native port-1 UDP socket', async () => {
+		const udp = dgram.createSocket('udp4')
+		await new Promise<void>(r => udp.bind(0, HOST, () => r()))
+		const localPort = udp.address().port
+		const request = rv.RendezvousMessage.toBinary(rv.RendezvousMessage.create({ union: {
+			oneofKind: 'testNatRequest', testNatRequest: rv.TestNatRequest.create({}),
+		} }))
+		const answer = new Promise<rv.RendezvousMessage>(resolve => udp.once('message', data => resolve(rv.RendezvousMessage.fromBinary(data))))
+		udp.send(request, PORT - 1, HOST)
+		const reply = await answer
+		if (reply.union.oneofKind !== 'testNatResponse') throw new Error('expected testNatResponse')
+		expect(reply.union.testNatResponse.port).toBe(localPort)
+		udp.close()
+	})
+
+	it('accepts a plaintext LocalAddr reply on a one-shot TCP connection', async () => {
+		const target = new TcpClient()
+		await target.open()
+		target.send(rv.RendezvousMessage.create({ union: register('target-lan', new Uint8Array(16).fill(11)) }))
+		await target.wait('registerPkResponse')
+		const controller = new TcpClient()
+		await controller.open()
+		controller.send(rv.RendezvousMessage.create({ union: {
+			oneofKind: 'punchHoleRequest',
+			punchHoleRequest: rv.PunchHoleRequest.create({ id: 'target-lan', licenceKey: publicKey }),
+		} }))
+		const ask = await target.wait('fetchLocalAddr')
+		if (ask.union.oneofKind !== 'fetchLocalAddr') throw new Error('expected fetchLocalAddr')
+
+		const answerer = new PlainTcpClient()
+		await answerer.open()
+		answerer.send(rv.RendezvousMessage.create({ union: {
+			oneofKind: 'localAddr',
+			localAddr: rv.LocalAddr.create({
+				socketAddr: ask.union.fetchLocalAddr.socketAddr,
+				id: 'target-lan',
+				localAddr: new Uint8Array([127, 0, 0, 1, 0x10, 0x0e]),
+			}),
+		} }))
+		const reply = await controller.wait('punchHoleResponse')
+		if (reply.union.oneofKind !== 'punchHoleResponse') throw new Error('expected response')
+		expect(reply.union.punchHoleResponse.union.oneofKind).toBe('isLocal')
+		controller.close(); target.close(); answerer.close()
 	})
 
 	it('drops UDP punch requests instead of reflecting them', async () => {

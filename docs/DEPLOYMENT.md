@@ -237,15 +237,34 @@ RustDesk → 设置 → 网络 → 解锁高级设置：
 
 ### 想走 WebRTC 直连还要额外一步
 
-自建域名下，RustDesk 的 `enable-webrtc` 默认是 **N**。被控端需要在本地配置里手动打开（手机端在 UI 里找对应开关），否则永远走中继。
-
-配置位置（Windows）：`%APPDATA%\RustDesk\config\RustDesk2.toml`
+自建域名下，RustDesk 的 `enable-webrtc` 默认是 **N**。被控端需要手动打开，否则永远走中继。优先用被控端**设置界面的开关**；它属于 UI 进程维护的 LocalConfig，Windows 下位于 `%APPDATA%\RustDesk\config\RustDesk_local.toml`（**不是** `RustDesk2.toml`）的 `[options]` 段：
 
 ```toml
+[options]
 enable-webrtc = 'Y'
 ```
 
+> 同一 `[options]` 段还有 `enable-udp-punch` / `enable-tcp-punch` / `enable-ipv6-punch` 等原生打洞开关。但经过 wss 接入时，服务端（Cloudflare Workers）终结 TLS/WebSocket，看不到客户端真实 UDP/TCP 源端口，因此这几个开关打开也**无法**完成传统 UDP/TCP 打洞。P2P 只能靠 WebRTC/ICE 自己开 UDP socket，其余情况回落中继。
+
 > WebRTC 能否真正直连，取决于两端 NAT 类型。对称 NAT / 企业防火墙下仍会回落到中继——这是正常的，不是配置错误。
+
+### 局域网互联慢：能做什么、不能做什么
+
+先说结论：**在当前 Cloudflare Workers 部署下，两台局域网设备之间无法做原生 TCP/UDP 打洞**。这不是配置问题，是架构边界：
+
+- Workers 没有 UDP socket API，也拿不到客户端真实源端口（TLS/WebSocket 由 Cloudflare 终结，服务端看到的源地址是边缘节点）。原生 RustDesk 的 UDP NAT 测试、TCP 端口复用打洞都依赖服务端观察/转发这个源端口，在这里做不到。
+- 客户端开着 `allow-websocket=Y` 时，`use_ws()` 为真，会跳过原生 `FetchLocalAddr`/`LocalAddr` 的局域网地址交换，直接走中继分支。
+- 服务端通告的 `socket_addr` 只是路由令牌（文档地址 + 随机端口），不是可达的内网地址。
+
+**局域网里唯一能绕开中继的 P2P 路径是 WebRTC**：两端各自用 ICE 收集候选（同一局域网下 host 候选就是 `192.168.x.x`），Worker 只转发 SDP 和 trickle candidate，媒体流不经过中继。前提是两端都开 `enable-webrtc`（自建域名默认 `N`，见上一节）。
+
+针对「连接慢 / 一直显示正在连接」，可做的优化（按收益排序）：
+
+1. **客户端**：在 `RustDesk_local.toml` 的 `[options]` 里把 wss 下无效的 `enable-udp-punch` / `enable-tcp-punch` / `enable-ipv6-punch` 关掉（设 `N`），减少无意义的打洞等待；**保留 `enable-webrtc = 'Y'`**，这是局域网唯一直连路径。客户端的 WebRTC / `request_relay`（4008）回退由它自己的计时决定，不由服务端 signalling 超时触发。
+2. **中继延迟**：如果两端都在同一地区却绕远路，调 `DO_LOCATION_HINT` 才是正解——它决定 Worker→DO 那一跳的位置。
+3. **服务端（次要）**：`PUNCH_SIGNAL_TIMEOUT_MS` 只限制 punch 信令 socket 的存活（默认 45s，下限 15s），用于回收僵死路由，**不会**让失败的 WebRTC 更早回退。调太小只会掐断仍在进行的 ICE trickle，不会让成功直连变快。
+
+> 原生 hbbs/hbbr 部署（非 Workers）才支持 `FetchLocalAddr` 交换内网地址做同 LAN 直连。若确实需要局域网千兆直连且不经公网，只能在 LAN 内部署原生服务端并让客户端指过去，这超出了纯 Workers 部署的范围。
 
 ---
 
@@ -271,7 +290,8 @@ Secret（`npx wrangler secret put <NAME> -c wrangler.local.json`）：
 | `MAX_RELAY_BUFFERED_BYTES` | 2 MiB | 单条中继 socket 的发送缓冲水位。交互优先保持默认；大屏/传文件可试 4 MiB |
 | `MAX_RELAY_QUEUE_MESSAGES` | 64 | 每条中继方向积压的消息数上限 |
 | `MAX_RELAY_QUEUE_BYTES` | 4 MiB | 每条中继方向积压的字节上限 |
-| `RELAY_HANDSHAKE_TIMEOUT_MS` | 30000 | 中继两端配对超时 |
+| `RELAY_HANDSHAKE_TIMEOUT_MS` | 30000 | 中继两端配对超时，最小 5000 |
+| `PUNCH_SIGNAL_TIMEOUT_MS` | 45000 | punch 信令 socket 在发起 punch 后的最长存活时间（15000–120000）。只管控服务端路由/alarm，**不决定**客户端何时放弃 WebRTC 或走 `request_relay`（4008）；调低不会加速成功直连，过小会掐断 ICE trickle |
 | `PBKDF2_ITERATIONS` | 见代码默认 | 账号密码哈希迭代次数，调高更安全但更慢 |
 | `RELAY_DEBUG_FRAMES` | 关 | 设 `1` 时记录每个方向前几帧的头部字节（排障用，别长期开） |
 | `RDV_DEBUG` | 关 | 设 `1` 时输出更多信令日志 |
