@@ -1,0 +1,30 @@
+{
+	// 浏览器侧代码（src/webclient/**）的独立 tsconfig。
+	//
+	// 不能和 Worker 的 tsconfig 混在一起：@cloudflare/workers-types 和 DOM 的
+	// 全局声明（Request/Response/WebSocket/Crypto…）互相冲突。esbuild 打包时
+	// 本来也不做类型检查，所以这里只是给 `npm run check` 一个能跑的校验入口。
+	"compilerOptions": {
+		"target": "es2022",
+		"lib": ["es2022", "dom", "dom.iterable"],
+		"module": "es2022",
+		"moduleResolution": "bundler",
+		"noEmit": true,
+		"isolatedModules": true,
+		"allowSyntheticDefaultImports": true,
+		"esModuleInterop": true,
+		"forceConsistentCasingInFileNames": true,
+		"strict": true,
+		"skipLibCheck": true,
+		"types": ["node"]
+	},
+	"include": [
+		"src/webclient/**/*.ts",
+		"src/message.ts",
+		"src/rendezvous.ts",
+		"scripts/webclient-probe.ts",
+		"test/webclient-session.test.ts",
+		"test/webclient-webrtc.test.ts",
+		"test/webclient-controls.test.ts"
+	]
+}

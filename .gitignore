@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+
+# User-local configuration (contains your domain, relay key and D1 id) — never commit
+config.json
+wrangler.local.json
+.dev.vars
+.env
+.env.*
+!.env.example
+
+# Wrangler local artifacts
+.wrangler/
+.wrangler-secrets/
+
+# Local transport labs (binaries, venv, signing key, probe logs)
+.quic-venv/
+.native-lab/
+.tmp/
+
+# Private deployment notes (account id, live domain, relay key)
+DEPLOY.md
+
+# Editor
+.vscode/
+.idea/
+
+# Logs
+*.log
+
+# Test output
+coverage/
+
+# Upstream sources pulled only to regenerate the protobuf bindings
+# (rustdesk/hbb_common + rustdesk/rustdesk). Third-party, not ours to vendor.
+reference/

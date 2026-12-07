@@ -1,0 +1,12 @@
+-- 设备密码密文（网页客户端「一键连」用）。
+--
+-- 地址簿里每条设备可以存一份 RustDesk 设备密码，用户在 /client 上点一下
+-- 就能直接连，不用每次手输。这个密码是**可逆**的：服务端要拿原文去连设备，
+-- 所以不能像账号密码那样只存 hash，只能加密落库。
+--
+-- 只存密文：AES-256-GCM，密钥由 Worker secret 经 HKDF 派生（见
+-- src/credential.ts），明文永远不落库。空串 = 这台设备还没存过密码，
+-- 控制台列表里的 `hasPassword` 就是按这个判的。
+--
+-- 密文格式：v1.<base64url(iv)>.<base64url(ciphertext)>
+ALTER TABLE peers ADD COLUMN password_enc TEXT NOT NULL DEFAULT '';

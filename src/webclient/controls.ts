@@ -1,0 +1,135 @@
+import * as message from '../message'
+
+type Shortcut = { id: string; label: string; windowsOnly?: boolean; sas?: boolean }
+type ShortcutDefinition = Shortcut & { key: message.ControlKey | string; modifiers?: message.ControlKey[] }
+
+const definitions: ShortcutDefinition[] = [
+	{ id: 'alt-tab', label: 'Alt+Tab', key: message.ControlKey.Tab, modifiers: [message.ControlKey.Alt] },
+	{ id: 'ctrl-alt-del', label: 'Ctrl+Alt+Del', key: message.ControlKey.CtrlAltDel, windowsOnly: true, sas: true },
+	{ id: 'ctrl-shift-esc', label: 'Ctrl+Shift+Esc', key: message.ControlKey.Escape, modifiers: [message.ControlKey.Control, message.ControlKey.Shift], windowsOnly: true },
+	{ id: 'win', label: 'Win', key: message.ControlKey.Meta, windowsOnly: true },
+	{ id: 'win-d', label: 'Win+D', key: 'd', modifiers: [message.ControlKey.Meta], windowsOnly: true },
+	{ id: 'win-e', label: 'Win+E', key: 'e', modifiers: [message.ControlKey.Meta], windowsOnly: true },
+	{ id: 'win-r', label: 'Win+R', key: 'r', modifiers: [message.ControlKey.Meta], windowsOnly: true },
+	{ id: 'alt-f4', label: 'Alt+F4', key: message.ControlKey.F4, modifiers: [message.ControlKey.Alt] },
+	...['c', 'v', 'x', 'a', 'z', 'y', 's', 'f', 'r'].map((key) => ({
+		id: `ctrl-${key}`, label: `Ctrl+${key.toUpperCase()}`, key, modifiers: [message.ControlKey.Control],
+	})),
+	{ id: 'f5', label: 'F5', key: message.ControlKey.F5 },
+	{ id: 'esc', label: 'Esc', key: message.ControlKey.Escape },
+	{ id: 'tab', label: 'Tab', key: message.ControlKey.Tab },
+	{ id: 'enter', label: 'Enter', key: message.ControlKey.Return },
+]
+
+export const SHORTCUTS: Array<{ id: string; label: string; windowsOnly?: boolean; sas?: boolean }> = definitions.map(
+	({ key, modifiers, ...shortcut }) => shortcut,
+)
+
+export function shortcutEvents(id: string): message.KeyEvent[] {
+	const shortcut = definitions.find((entry) => entry.id === id)
+	if (!shortcut) throw new RangeError('未知快捷键')
+	const modifiers = [...(shortcut.modifiers ?? [])]
+	// Legacy 的 chr 是 Unicode 码点；Map 的 chr 是被控端扫描码，不能混用。
+	const union: message.KeyEvent['union'] = typeof shortcut.key === 'string'
+		? { oneofKind: 'chr', chr: shortcut.key.codePointAt(0)! }
+		: { oneofKind: 'controlKey', controlKey: shortcut.key }
+	const events = [message.KeyEvent.create({
+		down: true,
+		press: true,
+		union,
+		modifiers,
+		mode: message.KeyboardMode.Legacy,
+	})]
+	// press 自动按抬主键，但修饰键仍需显式逆序释放，且不能重新声明已释放键。
+	for (let i = modifiers.length - 1; i >= 0; i--) {
+		events.push(message.KeyEvent.create({
+			union: { oneofKind: 'controlKey', controlKey: modifiers[i] },
+			down: false,
+			press: false,
+			modifiers: modifiers.slice(0, i),
+			mode: message.KeyboardMode.Legacy,
+		}))
+	}
+	return events
+}
+
+function validDimension(value: number): boolean {
+	return Number.isInteger(value) && value > 0 && value <= 16384
+}
+
+export function resolutionChoices(info: message.PeerInfo): Array<{ width: number; height: number }> {
+	const display = info.displays[info.currentDisplay]
+	const candidates = [...(info.resolutions?.resolutions ?? [])]
+	if (display) {
+		candidates.push(display)
+		if (display.originalResolution) candidates.push(display.originalResolution)
+	}
+	const choices: Array<{ width: number; height: number }> = []
+	const seen = new Set<string>()
+	for (const { width, height } of candidates) {
+		if (!validDimension(width) || !validDimension(height)) continue
+		const key = `${width}x${height}`
+		if (seen.has(key)) continue
+		seen.add(key)
+		choices.push({ width, height })
+	}
+	return choices
+}
+
+function validateDisplay(display: number): void {
+	if (!Number.isInteger(display) || display < 0 || display > 0x7fffffff) {
+		throw new RangeError('显示器编号必须是非负 int32 整数')
+	}
+}
+
+export function resolutionRequest(display: number, width: number, height: number): message.Message {
+	validateDisplay(display)
+	if (!validDimension(width) || !validDimension(height)) {
+		throw new RangeError('分辨率宽高必须是 1..16384 的整数')
+	}
+	return message.Message.create({
+		union: {
+			oneofKind: 'misc',
+			misc: message.Misc.create({
+				union: {
+					oneofKind: 'changeDisplayResolution',
+					changeDisplayResolution: message.DisplayResolution.create({
+						display,
+						resolution: message.Resolution.create({ width, height }),
+					}),
+				},
+			}),
+		},
+	})
+}
+
+export function switchDisplayRequest(display: number): message.Message {
+	validateDisplay(display)
+	return message.Message.create({
+		union: {
+			oneofKind: 'misc',
+			misc: message.Misc.create({
+				union: { oneofKind: 'switchDisplay', switchDisplay: message.SwitchDisplay.create({ display }) },
+			}),
+		},
+	})
+}
+
+export function qualityRequest(quality: 'low' | 'balanced' | 'best', fps: number): message.Message {
+	let imageQuality: message.ImageQuality
+	switch (quality) {
+		case 'low': imageQuality = message.ImageQuality.Low; break
+		case 'balanced': imageQuality = message.ImageQuality.Balanced; break
+		case 'best': imageQuality = message.ImageQuality.Best; break
+		default: throw new RangeError('未知画质')
+	}
+	if (!Number.isInteger(fps) || fps < 1 || fps > 60) throw new RangeError('帧率必须是 1..60 的整数')
+	return message.Message.create({
+		union: {
+			oneofKind: 'misc',
+			misc: message.Misc.create({
+				union: { oneofKind: 'option', option: message.OptionMessage.create({ imageQuality, customFps: fps }) },
+			}),
+		},
+	})
+}

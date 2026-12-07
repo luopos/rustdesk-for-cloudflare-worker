@@ -1,0 +1,45 @@
+{
+	"name": "hbbs-worker",
+	"private": true,
+	"type": "module",
+	"cloudflare": {
+		"label": "Durable Objects worker for HBBS"
+	},
+	"dependencies": {
+		"@protobuf-ts/runtime": "^2.11.1",
+		"hono": "^4.10.4",
+		"libsodium-wrappers": "^0.7.16"
+	},
+	"devDependencies": {
+		"@cloudflare/vitest-plugin": "^1.1.2",
+		"@protobuf-ts/plugin": "^2.11.1",
+		"@protobuf-ts/protoc": "^2.11.1",
+		"@types/libsodium-wrappers": "^0.7.14",
+		"@types/node": "^26.4.0",
+		"esbuild": "^0.28.2",
+		"tweetnacl": "^1.0.3",
+		"typescript": "5.8.3",
+		"vitest": "^4.1.11",
+		"wrangler": "^4.127.1"
+	},
+	"scripts": {
+		"cf-typegen": "wrangler types",
+		"check": "tsc --noEmit && tsc -p tsconfig.webclient.json && node scripts/check-console-render.mjs && node scripts/check-punch-viability.mjs && wrangler deploy --dry-run",
+		"check:console": "node scripts/check-console-render.mjs",
+		"check:punch": "node scripts/check-punch-viability.mjs",
+		"test": "vitest run",
+		"test:native": "vitest run -c vitest.native.config.ts",
+		"native:lab": "node scripts/run-native-lab.mjs",
+		"test:watch": "vitest",
+		"setup": "node scripts/setup.mjs",
+		"db:migrate": "wrangler d1 migrations apply rustdesk-relay --remote -c wrangler.local.json",
+		"db:migrate:local": "wrangler d1 migrations apply rustdesk-relay --local -c wrangler.local.json",
+		"proto": "protoc --ts_out src --proto_path reference reference/rendezvous.proto reference/message.proto",
+		"webclient": "node scripts/build-webclient.mjs",
+		"deploy": "wrangler deploy -c wrangler.local.json",
+		"deploy:setup": "node scripts/setup.mjs && wrangler deploy -c wrangler.local.json",
+		"tail": "wrangler tail -c wrangler.local.json",
+		"dev": "wrangler dev",
+		"start": "wrangler dev"
+	}
+}

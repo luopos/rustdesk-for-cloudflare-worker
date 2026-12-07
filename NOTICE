@@ -1,0 +1,27 @@
+# NOTICE
+
+This repository is a derivative of **lichon/hbbs-worker**
+(https://github.com/lichon/hbbs-worker), licensed under the MIT License.
+
+The original `LICENSE` file is retained verbatim:
+
+    MIT License
+    Copyright (c) 2025 lichon
+
+Modifications and additions in this repository are provided under the same
+MIT License terms.
+
+## Third-party protocol references
+
+The RustDesk wire protocol implemented here was derived from the public
+protobuf definitions and observed client behaviour of:
+
+- **rustdesk/rustdesk** — https://github.com/rustdesk/rustdesk (AGPL-3.0)
+- **rustdesk/hbb_common** — https://github.com/rustdesk/hbb_common (AGPL-3.0)
+
+No source code from those repositories is vendored or redistributed in this
+repository. `reference/` is gitignored and is fetched locally only when
+regenerating protobuf bindings.
+
+RustDesk is a trademark of its respective owners. This project is not
+affiliated with or endorsed by the RustDesk project.
