@@ -15,7 +15,9 @@ import adminSql from '../migrations/0003_admin_settings.sql?raw'
 import clientDevicesSql from '../migrations/0004_client_devices.sql?raw'
 import peerCredentialSql from '../migrations/0005_peer_credential.sql?raw'
 
-const SCHEMA_STATEMENTS = [initSql, usernameSql, adminSql, clientDevicesSql, peerCredentialSql]
+import accountKeysSql from '../migrations/0006_account_keys.sql?raw'
+
+const SCHEMA_STATEMENTS = [initSql, usernameSql, adminSql, clientDevicesSql, peerCredentialSql, accountKeysSql]
 	.join('\n')
 	.split('\n')
 	.filter((line) => line.trim().length > 0 && !line.trimStart().startsWith('--'))

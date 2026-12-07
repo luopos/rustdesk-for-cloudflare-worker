@@ -3,6 +3,9 @@ import { Hbbs as Hbbs_, Hbbr as Hbbr_ } from './hbbs'
 import type { WorkerEnv } from './env'
 import { readLocationHint, RELAY_DO_NAME, RENDEZVOUS_DO_NAME } from './protocol-utils'
 import { getServerSigner } from './signing'
+import { ensureAccountKey } from './account-key'
+import { readSessionToken, hashSessionToken } from './auth'
+import { findSessionUser } from './db'
 import { isWebSocketUpgrade, upgradeRequiredResponse } from './websocket'
 import { api } from './api'
 import { clientApi } from './client-api'
@@ -28,17 +31,23 @@ const app = new Hono<{ Bindings: WorkerEnv }>()
  * 没了，公钥直接从 hbbs 的签名私钥派生——同一个部署只有一个正确答案，
  * 让用户抄一遍纯属多余，抄错还会导致 KX 验签失败。
  */
-async function serverPublicKey(env: WorkerEnv): Promise<string> {
+async function serverPublicKey(env: WorkerEnv, request: Request): Promise<string> {
+	if (env.ACCOUNT_ISOLATION === '1') {
+		const token = readSessionToken(request)
+		const user = token ? await findSessionUser(env.DB, await hashSessionToken(token), Date.now()) : null
+		return user ? ensureAccountKey(env, user.id) : ''
+	}
 	const signer = await getServerSigner(env, env.HBBS_SIGN_SK)
 	return signer?.publicKeyBase64 ?? ''
 }
 
 app.get('/', async (c) => {
+	c.header('Cache-Control', 'private, no-store')
 	const url = new URL(c.req.url)
 	return c.html(renderConsole({
 		host: url.host,
 		origin: url.origin,
-		serverKey: await serverPublicKey(c.env),
+		serverKey: await serverPublicKey(c.env, c.req.raw),
 	}))
 })
 
@@ -76,12 +85,14 @@ app.get('/api/net/info', (c) => {
  * 页面和 bundle 都在 Worker 里，不需要静态资源绑定。
  */
 app.get('/client', async (c) => {
+	c.header('Cache-Control', 'private, no-store')
 	const url = new URL(c.req.url)
 	return c.html(renderWebClient({
 		host: url.host,
 		origin: url.origin,
 		version: WEBCLIENT_BUNDLE_VERSION,
-		serverKey: await serverPublicKey(c.env),
+		serverKey: await serverPublicKey(c.env, c.req.raw),
+		accountIsolation: c.env.ACCOUNT_ISOLATION === '1',
 	}))
 })
 

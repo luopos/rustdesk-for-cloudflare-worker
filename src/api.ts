@@ -29,7 +29,9 @@ import {
 	SESSION_TTL_MS,
 	verifyPassword,
 } from './auth'
-import { isValidPeerId } from './protocol-utils'
+import { isValidPeerId, resolveRelayHost } from './protocol-utils'
+import { ensureAccountKey } from './account-key'
+import { getServerSigner } from './signing'
 import { fetchOnlinePeers } from './online'
 import { clientIp, consumeAttempt } from './rate-limit'
 import { credentialSecret, openPassword, peerCredentialAad, sealPassword } from './credential'
@@ -361,6 +363,27 @@ api.get('/auth/me', requireUser, (c) => {
 	return c.json({ user: store.toUserDto(c.get('user')) })
 })
 
+// 仅本人可读的连接参数。不要返回 CRED_KEY、RELAY_KEY 原文或签名私钥。
+api.get('/account/connection', requireUser, async (c) => {
+	c.header('Cache-Control', 'no-store')
+	const url = new URL(c.req.url)
+	const isolated = c.env.ACCOUNT_ISOLATION === '1'
+	const publicKey = isolated
+		? await ensureAccountKey(c.env, c.get('user').id)
+		// 兼容模式只能给验签公钥；拿不到就留空，绝不把 RELAY_KEY 原文当 Key 下发。
+		: (await getServerSigner(c.env, c.env.HBBS_SIGN_SK))?.publicKeyBase64 ?? ''
+	return c.json({
+		idServer: url.host,
+		relayServer: resolveRelayHost(c.env.RELAY_SERVER_HOST, c.env.HBBS_RELAY_URL, url.origin),
+		apiServer: url.origin,
+		publicKey,
+		websocket: true,
+		accountIsolation: isolated,
+		bindingRequired: isolated,
+		clientOptions: { 'allow-websocket': 'Y', 'enable-webrtc': 'Y' },
+	})
+})
+
 // 设置 ----------------------------------------------------------------------
 
 /**
@@ -548,7 +571,7 @@ api.get('/peers', requireUser, async (c) => {
 
 	const userId = c.get('user').id
 	const rows = await store.listPeers(c.env.DB, userId)
-	const online = await fetchOnlinePeers(c.env)
+	const online = await fetchOnlinePeers(c.env, c.get('user').id)
 	const now = Date.now()
 
 	const stale = rows
@@ -786,7 +809,7 @@ api.get('/peers/:id/credential', requireUser, async (c) => {
 api.get('/online', requireUser, async (c) => {
 	const userId = c.get('user').id
 	const [online, rows] = await Promise.all([
-		fetchOnlinePeers(c.env),
+		fetchOnlinePeers(c.env, c.get('user').id),
 		store.listPeers(c.env.DB, userId),
 	])
 	const known = new Set(rows.map((row) => row.peer_id))

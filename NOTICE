@@ -19,9 +19,10 @@ protobuf definitions and observed client behaviour of:
 - **rustdesk/rustdesk** — https://github.com/rustdesk/rustdesk (AGPL-3.0)
 - **rustdesk/hbb_common** — https://github.com/rustdesk/hbb_common (AGPL-3.0)
 
-No source code from those repositories is vendored or redistributed in this
-repository. `reference/` is gitignored and is fetched locally only when
-regenerating protobuf bindings.
+`reference/` is gitignored and is fetched locally only when regenerating
+protobuf bindings; it is not distributed as part of this repository. This is
+a factual description of the repository workflow, not a legal determination
+of derivative-work status or applicable license obligations.
 
 RustDesk is a trademark of its respective owners. This project is not
 affiliated with or endorsed by the RustDesk project.

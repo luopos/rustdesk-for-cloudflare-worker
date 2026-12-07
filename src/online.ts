@@ -22,12 +22,15 @@ export interface OnlinePeer {
  * Returns an empty map on any failure: the console degrades to "在线状态未知"
  * instead of failing the whole page when the DO is being migrated.
  */
-export async function fetchOnlinePeers(env: WorkerEnv): Promise<Map<string, OnlinePeer>> {
+export async function fetchOnlinePeers(env: WorkerEnv, userId?: string): Promise<Map<string, OnlinePeer>> {
+	// 隔离模式缺账号上下文必须返回空，不能退回全局设备列表。
+	if (env.ACCOUNT_ISOLATION === '1' && !userId) return new Map()
 	try {
 		const stub = env.HBBS.get(env.HBBS.idFromName(RENDEZVOUS_DO_NAME), {
 			locationHint: readLocationHint(env.DO_LOCATION_HINT),
 		})
-		const response = await stub.fetch(`${HBBS_INTERNAL_ORIGIN}/peers`)
+		const query = env.ACCOUNT_ISOLATION === '1' ? `?userId=${encodeURIComponent(userId!)}` : ''
+		const response = await stub.fetch(`${HBBS_INTERNAL_ORIGIN}/peers${query}`)
 		if (!response.ok) {
 			return new Map()
 		}

@@ -37,6 +37,7 @@ import {
 	verifyPassword,
 } from './auth'
 import { clientIp, consumeAttempt } from './rate-limit'
+import { AccountDeviceConflictError, AccountDeviceValidationError, bindAccountDevice } from './account-key'
 
 type ClientEnv = { Bindings: WorkerEnv }
 
@@ -54,7 +55,7 @@ const DUMMY_PASSWORD_HASH =
 	'pbkdf2-sha256$100000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
 
 const MAX_PEER_ID_LENGTH = 64
-const MAX_UUID_LENGTH = 80
+const MAX_UUID_LENGTH = 128
 const PEER_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
 
 function logEvent(message: string, fields: Record<string, string | number | boolean> = {}): void {
@@ -132,16 +133,25 @@ async function recordDevice(
 	body: Record<string, unknown> | null,
 	now: number,
 ): Promise<void> {
-	const peerId = text(body?.id, MAX_PEER_ID_LENGTH)
-	// 没有设备 ID 就没法当主键，跳过——不影响登录。
-	if (!peerId || !PEER_ID_PATTERN.test(peerId)) {
+	const isolation = c.env.ACCOUNT_ISOLATION === '1'
+	const rawPeerId = typeof body?.id === 'string' ? body.id.trim() : ''
+	const rawUuid = typeof body?.uuid === 'string' ? body.uuid.trim() : ''
+	const peerId = isolation ? rawPeerId : text(body?.id, MAX_PEER_ID_LENGTH)
+	const uuid = isolation ? rawUuid : text(body?.uuid, MAX_UUID_LENGTH)
+	// 没有设备 ID 就没法记录；缺 UUID 可正常登录为 controller，绝不创建空 UUID 归属。
+	if (isolation) {
+		if (!peerId || !uuid) return
+		// 只在密码/token 校验成功后声明归属；严格校验不截断标识，不从展示记录推断。
+		// 冲突/校验错误会在创建登录会话之前返回403/400。兼容模式完全不执行绑定。
+		await bindAccountDevice(c.env, userId, peerId, uuid)
+	} else if (!peerId || !PEER_ID_PATTERN.test(peerId)) {
 		return
 	}
 	const info = readDeviceInfo(body?.deviceInfo)
 	await store.upsertClientDevice(c.env.DB, {
 		user_id: userId,
 		peer_id: peerId,
-		uuid: text(body?.uuid, MAX_UUID_LENGTH),
+		uuid,
 		device_name: info.deviceName,
 		os: info.os,
 		version: info.version,
@@ -188,8 +198,18 @@ clientApi.post('/login', async (c) => {
 		return c.json({ error: '用户名或密码不对' }, 401)
 	}
 
+	try {
+		await recordDevice(c, user.id, body, now)
+	} catch (error) {
+		if (error instanceof AccountDeviceConflictError) {
+			return c.json({ error: error.message }, 403)
+		}
+		if (error instanceof AccountDeviceValidationError) {
+			return c.json({ error: error.message }, 400)
+		}
+		throw error
+	}
 	await store.deleteExpiredSessions(c.env.DB, now)
-	await recordDevice(c, user.id, body, now)
 
 	const token = newSessionToken()
 	await store.insertSession(c.env.DB, {
@@ -218,7 +238,17 @@ clientApi.post('/currentUser', async (c) => {
 		return c.json({ error: '登录已失效，请重新登录' }, 401)
 	}
 	const body = await readJsonObject(c)
-	await recordDevice(c, user.id, body, Date.now())
+	try {
+		await recordDevice(c, user.id, body, Date.now())
+	} catch (error) {
+		if (error instanceof AccountDeviceConflictError) {
+			return c.json({ error: error.message }, 403)
+		}
+		if (error instanceof AccountDeviceValidationError) {
+			return c.json({ error: error.message }, 400)
+		}
+		throw error
+	}
 	return c.json(userPayload(user))
 })
 

@@ -2,7 +2,7 @@
 
 本文是完整、可照抄的部署流程。仓库里**不含任何真实域名、密钥或账号信息**，所有值都需要你自己生成。
 
-- 只想快速跑起来：看 [README](../README_zh-CN.md) 的「部署」一节。
+- 只想快速跑起来：看 [README](../README.md) 的「部署」一节。
 - 想搞清楚每一步在干什么、怎么调优、怎么回滚：看这里。
 
 ---
@@ -76,7 +76,7 @@ npx wrangler d1 create rustdesk-relay
 | 字段 | 说明 |
 |---|---|
 | `domain` | 你的域名，不带 `https://`、不带端口、不带路径 |
-| `key` | Relay 准入密钥。所有 RustDesk 客户端的 **Key** 字段都填它。生成：`node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"` |
+| `key` | 旧模式下的全局 Relay 准入密钥（上传为 `RELAY_KEY`）。启用 `ACCOUNT_ISOLATION='1'` 时，客户端应使用账号设置页的个人 Key，而不是这份全局值。生成：`node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"` |
 | `locationHint` | Durable Object 区域提示：`apac` / `apac-ne` / `apac-se` / `wnam` / `enam` / `weur` / `eeur` / `sam` / `oc` / `afr` / `me` |
 | `d1DatabaseId` | D1 数据库 UUID（可选） |
 
@@ -95,16 +95,23 @@ npm run setup
 这一步做三件事：
 
 1. 用 `wrangler.json` 模板 + `config.json` 生成 `wrangler.local.json`（含你的域名、D1 ID、`CRED_KEY`）。
-2. 上传 Secret `RELAY_KEY`（= `config.json` 的 `key`）。
+2. 上传 Secret `RELAY_KEY`（= `config.json` 的 `key`，仅兼容模式作为中继准入密钥）。
 3. 上传 Secret `HBBS_RELAY_URL`（= `wss://<你的域名>`）。
 
-关于 `CRED_KEY`（加密已存设备密码用的主密钥），`setup` 的取值顺序是：
+关于 `CRED_KEY`（账号私钥加密主密钥；设备密码另有一套回退策略），`setup` 的取值顺序是：
 
 ```
 config.json 的 credKey  →  现有 wrangler.local.json 的 CRED_KEY  →  新生成一个并写回 config.json
 ```
 
-**它不会重复生成**：换一个值等于让库里所有已存设备密码失效。首次部署后请把生成的 `credKey` 当作机密保管（`config.json` 已 gitignore）。
+**它不会重复生成**：换一个值等于让库里所有账号身份根失效（设备密码是否受影响取决于它实际用的是 `CRED_KEY` 还是回退的 `RELAY_KEY`）。首次部署后请把生成的 `credKey` 当作机密保管（`config.json` 已 gitignore）。
+
+密钥策略要分开看：
+
+- **账号身份根**：启用 `ACCOUNT_ISOLATION='1'` 时严格要求非空 `CRED_KEY`，不能用 `RELAY_KEY` 共享字符串代替。
+- **设备密码保险库**：仍沿用 `credential.ts` 的 `CRED_KEY` → `RELAY_KEY` 回退；设备密码实际用哪个密钥取决于部署配置，更换对应密钥会让已存密码失效。
+
+上线前确认 `wrangler.local.json` 里有独立的 `CRED_KEY`，但不要把这两套策略写成同一条。
 
 > `wrangler.local.json` 也在 `.gitignore` 里。`wrangler.json` 是给所有人的模板，里面只有 `rust.example.com` 和全零 D1 ID。
 
@@ -119,7 +126,7 @@ npm run db:migrate
 等价于 `wrangler d1 migrations apply rustdesk-relay --remote -c wrangler.local.json`。
 本地调试用 `npm run db:migrate:local`。
 
-迁移是幂等的，重复执行只会跳过已应用的版本。
+迁移是幂等的，重复执行只会跳过已应用的版本。启用账号隔离前，必须确认 `0006_account_keys.sql` 已执行成功；该迁移新增账号密钥与设备绑定表，不会导入旧全局 Key，也不会按旧设备记录推断所有权。
 
 ---
 
@@ -140,9 +147,9 @@ npm run db:migrate
 
 ---
 
-## 7.（可选）开启端到端加密校验
+## 7.（可选）开启端到端加密校验（兼容模式）
 
-不做这一步，原生客户端每次连接都会提示 *"Could not verify end-to-end encryption"*。做了之后客户端显示已验证。
+不做这一步，兼容模式下原生客户端每次连接都会提示 *"Could not verify end-to-end encryption"*。做了之后客户端显示已验证。此全局 `HBBS_SIGN_SK` 只在 `ACCOUNT_ISOLATION != '1'` 的兼容路径生效；启用账号隔离后，每个账号使用自己的签名密钥，不应再让所有用户共用这一份。
 
 ```bash
 node -e "const n=require('tweetnacl');const k=n.sign.keyPair();console.log('PUBLIC:',Buffer.from(k.publicKey).toString('base64'));console.log('SECRET:',Buffer.from(k.secretKey).toString('base64'))"
@@ -153,9 +160,9 @@ npx wrangler secret put HBBS_SIGN_SK -c wrangler.local.json
 # 粘贴 SECRET 那串（88 字符）
 ```
 
-然后把 **PUBLIC** 那串（44 字符）填进每个控制端 RustDesk 的 **Key** 字段。
+旧全局模式下，把 **PUBLIC** 那串（44 字符）填进每个控制端 RustDesk 的 **Key** 字段。启用账号隔离时，Key 字段应填账号设置页显示的个人 Ed25519 公钥；`HBBS_SIGN_SK` 不再作为所有用户的统一 Key。
 
-> ⚠️ 别把 PUBLIC 和 `config.json` 的 relay `key` 搞混：前者是签名公钥，后者是中继准入密钥。
+> ⚠️ 别把账号个人 Key、`HBBS_SIGN_SK` 对应的 PUBLIC、以及 `config.json` 的 relay `key` 搞混：第一个是每账号身份公钥，第二个是可选的全局面签名公钥，第三个是旧模式的中继准入密钥。
 
 ---
 
@@ -196,6 +203,26 @@ curl -s https://rust.example.com/healthz
 
 ## 10. 客户端配置（两端设备都要做）
 
+### 账号隔离与原生客户端绑定（实验性，默认关闭）
+
+模板默认 `ACCOUNT_ISOLATION='0'`（兼容模式）。账号隔离是实验性功能，绑定、Key 切换和原生在线状态已完成真机验证，但设备绑定是声明式的，不等于强多租户认证；必须显式设为 `'1'` 才启用，且需要完成下面的迁移。生产环境仍建议先让所有被控端绑定并灰度观察。
+
+启用后，登录账号的「设置」页会显示并允许复制该账号的 ID、Relay、API、Key 与客户端选项；所有登录用户可见，管理员另有公开注册开关。Key 是账号独立 Ed25519 公钥，用于验签与账号命名空间选择，**不是密码或准入 secret**；对应私钥由服务端用 AES-GCM 加密存入 D1，永不返回客户端。公钥可以安全复制，真正访问控制仍靠设备密码/2FA。
+
+原生 RustDesk 客户端必须先完成设备绑定：
+
+1. 在 RustDesk 的高级网络设置里将 API Server 指向本部署的 `https://你的域名`，通过客户端登录入口用目标账号登录；登录请求会携带本机 peer ID 与 uuid，服务端在账号密码校验成功后建立声明式绑定。
+2. 被控端也要配置同一个 API Server 并至少登录一次，否则不会绑定到账号。原生 `RegisterPk` 不带 Key，绑定不是可选项。
+3. 再回到该账号设置页复制并填入个人 ID、Relay、API、Key 与选项。两端需使用同一账号对应的 Key/配置。
+
+绑定只有在隔离模式下、且密码登录或 `currentUser` 的 Bearer 校验成功后才发生：缺 peer ID 或 uuid 仍登录成功但绝不绑定（可作控制端）；非法非空 id/uuid 返回 400；跨账号已绑定返回 403 且不签发新会话；同账号上报新 uuid 会迁移归属。合法 peer ID 为 2–64 位 `[A-Za-z0-9_-]`，uuid trim 后 1–128 字符。设备要参与 punch、被本账号 punch、获取签名或出现在控制台设备列表，还需 `account_devices` 中存在 peer_id 绑定且绑定 uuid 与本次注册一致。兼容模式完全不写 `account_devices`，旧 `client_devices` 的多账号同 ID 行为保持不变；隔离模式下 peer ID 全局独占，克隆机需换 ID。
+
+隔离模式的真正鉴权字段：浏览器控制端在 `/ws/id`、`/ws/relay` 升级时带 `rd_console_session` cookie；原生控制端在 `PunchHoleRequest.token` / `RequestRelay.token` 带账号 access_token；服务端校验其 userId 与 `licenceKey` 所属账号一致。原生被控端 `RequestRelay` 没有 token 和设备 id，只能消费控制端鉴权通过后签发的一次性 ticket（120 秒、一次消费、绑定 account+uuid 命名空间），因此“单个公钥 + 任意 uuid”进不来。`RELAY_KEY`/`HBBS_SIGN_SK` 在隔离模式不参与：拿全局 Key 发 punch 会 `LICENSE_MISMATCH`、发 `RequestRelay` 会 4001 close；账号 signer 取不到时直接拒绝，不发 unsigned pk。
+
+未绑定设备仍可正常 `RegisterPk`（否则登录前无法上线），但 session 账号为空：不能 punch、不能被本账号 punch、拿不到签名、也不出现在控制台设备列表。用户在这些设备上完成客户端登录后服务端写入绑定，下一次 punch 或重连注册会懒加载绑定并接管租户，无需手改配置。原生 `OnlineRequest` 在线状态同样按租户过滤；注册早于绑定的 session 会被懒归属，不需要为了显示在线状态而重连。绑定只证明账号身份，不证明设备控制权，任意已注册账号可能抢先声明未绑定 ID，设备密码仍是最终防线；本仓库不宣称已实现强多租户认证。仅登录网页控制台不算绑定；控制台展示的是每账号配置，不能据此推断旧全局 `config.json` 的 relay `key` 或 `HBBS_SIGN_SK` 被替换。
+
+注意：原生 HTTP login 上报的 uuid 是 encode64(raw)，`RegisterPk` 的 uuid 是 raw bytes；隔离模式按 `bytesToBase64(req.uuid)` 规范化后已完成真机绑定验证。设备绑定仍是声明式的，启用 `ACCOUNT_ISOLATION='1'` 前仍建议用真实客户端完成灰度。
+
 RustDesk → 设置 → 网络 → 解锁高级设置：
 
 | 字段 | 值 |
@@ -204,7 +231,9 @@ RustDesk → 设置 → 网络 → 解锁高级设置：
 | ID 服务器 | 你的域名（不带协议头、不带端口） |
 | 中继服务器 | 你的域名 |
 | API 服务器 | `https://你的域名`（必须带 https） |
-| Key | `config.json` 里的 `key` |
+| Key | 账号设置页的个人 Key（账号隔离）；旧模式填 `config.json` 的 `key` |
+
+控制台设置页在隔离模式显示「Key（账号 Ed25519 公钥）」，兼容模式显示「Key（部署公钥）」；另有只读的「允许 WebSocket」(`allow-websocket=Y`) 与「启用 WebRTC」(`enable-webrtc=Y`)，并显示 WebSocket / 账号隔离 / 设备绑定状态。Key 为空时页面禁止整套复制并提示联系管理员。整体复制是 6 行纯文本：`ID Server` / `Relay Server` / `API Server` / `Key` / `allow-websocket=Y` / `enable-webrtc=Y`。两台设备必须填同一个账号的 Key；被控端需先在本站登录一次完成绑定。
 
 ### 想走 WebRTC 直连还要额外一步
 
@@ -226,15 +255,16 @@ Secret（`npx wrangler secret put <NAME> -c wrangler.local.json`）：
 
 | 名称 | 必需 | 说明 |
 |---|---|---|
-| `RELAY_KEY` | ✅ | 中继准入密钥，`setup` 自动上传 |
+| `RELAY_KEY` | ✅ | 兼容模式的中继准入密钥，`setup` 自动上传；隔离模式完全不读它：全局 Key 发 punch 会 `LICENSE_MISMATCH`、发 `RequestRelay` 会 4001 close |
 | `HBBS_RELAY_URL` | ✅ | `wss://<域名>`，`setup` 自动上传 |
-| `HBBS_SIGN_SK` | 可选 | Ed25519 私钥，开启后客户端显示已验证 |
-| `CRED_KEY` | 可选 | 设备密码加密主密钥；缺省回落到 `RELAY_KEY` |
+| `HBBS_SIGN_SK` | 可选 | 兼容模式的全局 Ed25519 签名私钥；隔离模式一律用账号自己的 signer，取不到就拒绝，不发 unsigned pk |
+| `CRED_KEY` | 启用隔离时 ✅ | 账号身份根加密主密钥，启用账号隔离严格要求非空、不能依赖 `RELAY_KEY` 回退；更换会让既有账号身份根无法解密。设备密码保险库仍走 `CRED_KEY` → `RELAY_KEY` 回退，是独立策略 |
 
 普通变量（`wrangler.local.json` 的 `vars`，或 Dashboard → Variables）：
 
 | 名称 | 默认 | 说明 |
 |---|---|---|
+| `ACCOUNT_ISOLATION` | `0` | 实验性账号级中继隔离。`0` 为兼容模式；设为 `1` 前必须完成 `0006` 迁移、显式 `CRED_KEY`、全部被控端绑定与灰度验证 |
 | `DO_LOCATION_HINT` | `apac` | DO 区域提示。**改这个才可能改善中继延迟** |
 | `MAX_SESSIONS` | 100 | 在线设备 ID 上限（不是并发远程会话数） |
 | `MAX_PENDING_CONNECTIONS` | 256 | 尚未完成注册的等待连接上限 |
@@ -261,7 +291,8 @@ npm run tail          # 实时日志
 | 日志 | 含义 |
 |---|---|
 | `relay socket assigned` | 中继两端配对成功 |
-| `relay authentication failed` | 客户端 Key 与 `RELAY_KEY` 不一致 |
+| `relay authentication failed` | 隔离模式下客户端 Key 与当前账号 Key 不一致，或设备未绑定（常见 `license mismatch`）；兼容模式下客户端 Key 与 `RELAY_KEY` 不一致 |
+| `rendezvous authentication failed` | 信令侧账号 Key 未匹配或请求方已注册到另一账号；跨账号访问会被拒绝 |
 | `relay pending queue limit reached` | 某条中继积压超过上限，会话会被主动关闭 |
 | `relay send stalled` | 对端 15 秒毫无进展，判定链路已死 |
 | `relay handshake timeout` | 一端连上后另一端 30 秒没来 |
@@ -290,6 +321,17 @@ npx wrangler rollback -c wrangler.local.json
 
 D1 迁移**不会**随 rollback 回退。改表结构前先备份：`npx wrangler d1 export rustdesk-relay --remote --output backup.sql -c wrangler.local.json`。
 
+启用账号隔离后想临时恢复旧行为，可把 `ACCOUNT_ISOLATION` 设为 `0` 再部署。这会让信令/中继回到兼容模式的全局 Key，**不再提供账号级租户隔离**；`account_keys` / `account_devices` 表可以保留不动，但不会自动重生账号身份根。回滚前请确认所有客户端仍能拿到兼容模式的全局 Key，否则它们会连不上。若之后重新开启隔离，客户端仍需按账号绑定流程登录。
+
+### 账号隔离上线检查清单
+
+- [ ] D1 已备份，`0006_account_keys.sql` 已成功执行（不会回填旧全局 Key / 旧设备归属）
+- [ ] 已显式配置 `CRED_KEY` 供账号身份根使用（不能依赖 `RELAY_KEY` 回退）；设备密码保险库的 `CRED_KEY` → `RELAY_KEY` 回退是另一套策略
+- [ ] 保持 `ACCOUNT_ISOLATION='0'` 时，所有被控端已用对应账号登录完成 peer ID + uuid 绑定
+- [ ] 各账号已从设置页复制新的 ID/Relay/API/Key，并完成灰度验证
+- [ ] 切换 `ACCOUNT_ISOLATION='1'` 后验证：跨账号连接被拒绝、未绑定设备不可控、同账号设备可正常中继
+- [ ] 已记录回滚步骤（切回 `0`、恢复全局 Key），并接受回滚后不再有租户隔离
+
 ---
 
 ## 14. 成本与配额
@@ -308,8 +350,11 @@ D1 迁移**不会**随 rollback 回退。改表结构前先备份：`npx wrangle
 ## 15. 安全清单
 
 - [ ] `config.json` / `wrangler.local.json` / `.env.cloudflare` 从未提交（`.gitignore` 已覆盖）
-- [ ] `key` 足够长且随机，没有复用到别处
-- [ ] `CRED_KEY` 已备份；丢失等于所有已存设备密码失效
+- [ ] `key` 足够长且随机，没有复用到别处（仅兼容模式使用）
+- [ ] `CRED_KEY` 已显式配置并备份；账号身份根严格要求非空 `CRED_KEY`，丢失/更换会让账号私钥密文失效。设备密码按其实际使用的 `CRED_KEY` 或回退 `RELAY_KEY` 单独评估
+- [ ] 启用账号隔离前已执行 `0006_account_keys.sql`，所有被控端完成账号登录与设备绑定，并做过灰度
+- [ ] 已告知用户：账号 Key 是公开身份公钥，不是密码/准入 secret；声明式绑定不证明设备控制权，设备密码仍是最终防线
+- [ ] 未把实验性账号隔离宣称为已完成的强多租户认证
 - [ ] 被控端设置了强密码或 2FA
 - [ ] 生产环境关闭 `RELAY_DEBUG_FRAMES` / `RDV_DEBUG`
 - [ ] 定期 `npm audit` 与 `npm run check`

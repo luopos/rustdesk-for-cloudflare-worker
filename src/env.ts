@@ -11,6 +11,8 @@ export type WorkerEnv = Env & {
 	/** PBKDF2 迭代次数。默认 100000；调高会拖慢登录但更难离线爆破。 */
 	PBKDF2_ITERATIONS?: string
 	RELAY_KEY?: string
+	/** "1"：按账号独立公钥与已登录绑定设备隔离；"0"：兼容旧共享服务。 */
+	ACCOUNT_ISOLATION?: string
 	/**
 	 * 设备密码加密用的主 secret（见 `src/credential.ts`）。
 	 *

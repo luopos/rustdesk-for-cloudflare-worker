@@ -15,6 +15,8 @@ export default defineConfig({
 				// migrations/0001_init.sql itself, so the schema stays in one place.
 				d1Databases: ['DB'],
 				bindings: {
+					// 旧协议回归保留兼容模式；账号隔离有独立测试显式开启。
+					ACCOUNT_ISOLATION: '0',
 					RELAY_KEY: 'test-relay-key',
 					// 设备密码加密用的主 secret（src/credential.ts）。固定值，
 					// 这样同一个测试里的 seal/open 能对上；换值等于换密钥。
