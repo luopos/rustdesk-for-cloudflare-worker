@@ -15,6 +15,7 @@
 import { build } from 'esbuild'
 import { createHash } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
+import { gzipSync } from 'node:zlib'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -50,7 +51,11 @@ async function bundle(entry) {
 	// 没有它，浏览器会一直用缓存里的旧 bundle —— 改了代码看不到效果，
 	// 排查起来能浪费半小时。
 	const version = createHash('sha256').update(code).digest('hex').slice(0, 12)
-	return { code, version }
+	// 内联前先 gzip：明文 1 MiB 的 bundle 会让每次部署多传近 1 MiB，
+	// 上行慢的时候 wrangler 直接超时。解压在 Worker 里做一次（见
+	// src/webclient-asset.ts），浏览器拿到的还是普通 JS。
+	const packed = gzipSync(Buffer.from(code, 'utf8'), { level: 9 }).toString('base64')
+	return { code, version, packed }
 }
 
 const main = await bundle('main.ts')
@@ -65,14 +70,15 @@ const banner = `/**
 await writeFile(
 	outFile,
 	`${banner}export const WEBCLIENT_BUNDLE_VERSION = '${main.version}'\n`
-	+ `export const WEBCLIENT_BUNDLE = ${JSON.stringify(main.code)}\n`
+	+ `export const WEBCLIENT_BUNDLE_GZIP = '${main.packed}'\n`
 	+ `export const WEBCLIENT_SELFTEST_VERSION = '${selftest.version}'\n`
-	+ `export const WEBCLIENT_SELFTEST = ${JSON.stringify(selftest.code)}\n`,
+	+ `export const WEBCLIENT_SELFTEST_GZIP = '${selftest.packed}'\n`,
 	'utf8',
 )
 
 const kb = (text) => (text.length / 1024).toFixed(1)
 console.log(
-	`webclient bundle: ${kb(main.code)} KiB (${main.version}), `
-	+ `selftest: ${kb(selftest.code)} KiB (${selftest.version}) -> src/webclient-bundle.ts`,
+	`webclient bundle: ${kb(main.code)} KiB → gzip ${kb(main.packed)} KiB (${main.version}), `
+	+ `selftest: ${kb(selftest.code)} KiB → gzip ${kb(selftest.packed)} KiB (${selftest.version}) `
+	+ `-> src/webclient-bundle.ts`,
 )

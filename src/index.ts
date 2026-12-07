@@ -8,11 +8,12 @@ import { api } from './api'
 import { clientApi } from './client-api'
 import { renderWebClient, renderWebClientSelftest } from './webclient-page'
 import {
-	WEBCLIENT_BUNDLE,
+	WEBCLIENT_BUNDLE_GZIP,
 	WEBCLIENT_BUNDLE_VERSION,
-	WEBCLIENT_SELFTEST,
+	WEBCLIENT_SELFTEST_GZIP,
 	WEBCLIENT_SELFTEST_VERSION,
 } from './webclient-bundle'
+import { inflateBundle } from './webclient-asset'
 import { renderConsole } from './ui'
 
 export class Hbbs extends Hbbs_ { }
@@ -84,8 +85,8 @@ app.get('/client', async (c) => {
 	}))
 })
 
-app.get('/client/app.js', (c) => {
-	return c.body(WEBCLIENT_BUNDLE, 200, {
+app.get('/client/app.js', async (c) => {
+	return c.body(await inflateBundle(WEBCLIENT_BUNDLE_GZIP), 200, {
 		'Content-Type': 'text/javascript; charset=utf-8',
 		// URL 里带了内容指纹（`?v=<hash>`），换 bundle 就是换 URL，
 		// 所以可以放心长缓存。
@@ -106,8 +107,8 @@ app.get('/client/selftest', (c) => {
 	}))
 })
 
-app.get('/client/selftest.js', (c) => {
-	return c.body(WEBCLIENT_SELFTEST, 200, {
+app.get('/client/selftest.js', async (c) => {
+	return c.body(await inflateBundle(WEBCLIENT_SELFTEST_GZIP), 200, {
 		'Content-Type': 'text/javascript; charset=utf-8',
 		'Cache-Control': 'public, max-age=31536000, immutable',
 	})

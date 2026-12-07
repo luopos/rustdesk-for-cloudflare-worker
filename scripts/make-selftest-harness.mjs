@@ -2,20 +2,24 @@
  * 把 `src/webclient-bundle.ts` 里的 selftest bundle 摊成一个本地静态页面，
  * 好在真实 Chromium 里跑一遍 WebCodecs 解码自检。
  *
+ * bundle 在 Worker 里是 gzip+base64 存的，这里先解开再落盘。
+ *
  * 只在验证时用：`node scripts/make-selftest-harness.mjs`，然后起个静态服务
  * 打开 `.tmp/selftest-harness/index.html`。不参与部署。
  */
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { gunzipSync } from 'node:zlib'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const source = readFileSync(join(root, 'src/webclient-bundle.ts'), 'utf8')
-const match = /export const WEBCLIENT_SELFTEST = (".*")\n/.exec(source)
-if (!match) {
+const prefix = 'export const WEBCLIENT_SELFTEST_GZIP = '
+const line = source.split('\n').find((row) => row.startsWith(prefix))
+if (!line) {
 	throw new Error('webclient-bundle.ts 里没有 selftest bundle，先跑 npm run webclient')
 }
-const js = JSON.parse(match[1])
+const js = gunzipSync(Buffer.from(line.slice(prefix.length).replace(/^'|'$/g, ''), 'base64')).toString('utf8')
 
 const dir = join(root, '.tmp/selftest-harness')
 mkdirSync(dir, { recursive: true })
