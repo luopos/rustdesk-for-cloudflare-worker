@@ -30,7 +30,7 @@ import {
 } from './crypto'
 import { passwordProof } from './password'
 import { PATH_UNKNOWN, WebRtcTransport, resolvePeerConnection, verifyDtlsFingerprint } from './webrtc'
-import { SHORTCUTS, shortcutEvents, resolutionChoices, resolutionRequest, switchDisplayRequest, qualityRequest } from './controls'
+import { shortcutUnavailableReason, shortcutEvents, resolutionChoices, resolutionRequest, switchDisplayRequest, qualityRequest } from './controls'
 
 /** 报给对端的版本号。只影响它选编码器，不影响协议本身。 */
 const CLIENT_VERSION = '1.5.3'
@@ -948,9 +948,8 @@ export class WebSession {
 	shortcut(id: string): void {
 		const info = this.requireControl()
 		if (!this.keyboardAllowed) throw new Error('被控端未允许键盘控制')
-		const shortcut = SHORTCUTS.find(item => item.id === id)
-		if (shortcut?.windowsOnly && info.platform !== 'Windows') throw new Error('此快捷键仅适用于 Windows')
-		if (shortcut?.sas && !info.sasEnabled) throw new Error('对端未启用安全注意序列；需要安装服务并允许 Ctrl+Alt+Del')
+		const reason = shortcutUnavailableReason(id, info)
+		if (reason) throw new Error(reason)
 		for (const event of shortcutEvents(id)) this.key(event)
 	}
 

@@ -31,7 +31,14 @@ describe('网页客户端', () => {
 			expect(html).toContain(`id="${id}"`)
 		}
 		expect(html).toContain('id="remote-controls" disabled')
+		expect(html).toContain('id="shortcut-note"')
 		expect(html).toContain('本地显示只调整网页缩放')
+		// 连接后切紧凑模式：设备栏和控制条隐藏，但页脚保留展开入口。
+		expect(html).toContain('#app.compact #sidebar')
+		expect(html).toContain('#app.compact #remote-controls')
+		expect(html).toContain('id="panel-toggle"')
+		expect(html).toContain('id="panel-toggle" class="btn ghost sm" type="button" aria-controls="sidebar remote-controls" aria-expanded="true"')
+		expect(html).toContain('>收起面板</button>')
 		// 没登录时由 JS 亮出这张闸门卡片，不是服务端重定向。
 		expect(html).toContain('id="login-gate"')
 		// bundle 必须走同源绝对地址，页面挂在任何路径下都能加载。
@@ -48,6 +55,11 @@ describe('网页客户端', () => {
 		expect(js.length).toBeGreaterThan(100_000)
 		expect(js).toContain('punchHoleRequest')
 		expect(js).toContain('loginRequest')
+		// 紧凑模式的切换逻辑确实打进了 bundle，不只是页面上的死按钮。
+		expect(js).toContain('panel-toggle')
+		// esbuild 会把中文转成大写 \uXXXX，两种形态都认。
+		expect(js).toMatch(/展开面板|\\u5C55\\u5F00\\u9762\\u677F/i)
+		expect(js).toContain('compact')
 	})
 
 	it('bundle 的 URL 带内容指纹，换版本就是换 URL', async () => {

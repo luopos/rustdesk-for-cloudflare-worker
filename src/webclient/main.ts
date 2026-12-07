@@ -12,7 +12,7 @@
 import * as message from '../message'
 import { WebSession, MouseButton, MouseKind } from './session'
 import { CursorPainter, VideoRenderer, webCodecsSupported } from './video'
-import { SHORTCUTS, resolutionChoices } from './controls'
+import { SHORTCUTS, resolutionChoices, shortcutUnavailableReason } from './controls'
 
 /**
  * 粗粒度浏览器名，只为了让人从截图上就能判断「是不是该换个浏览器」。
@@ -183,6 +183,7 @@ interface Elements {
 	status: HTMLElement
 	disconnectButton: HTMLButtonElement
 	fullscreenButton: HTMLButtonElement
+	panelToggle: HTMLButtonElement
 	remoteControls: HTMLFieldSetElement
 	shortcut: HTMLSelectElement
 	sendShortcut: HTMLButtonElement
@@ -195,6 +196,7 @@ interface Elements {
 	fps: HTMLSelectElement
 	viewMode: HTMLSelectElement
 	controlNote: HTMLElement
+	shortcutNote: HTMLElement
 	transport: HTMLElement
 }
 
@@ -230,6 +232,7 @@ function collect(): Elements {
 		status: byId('status'),
 		disconnectButton: byId<HTMLButtonElement>('disconnect'),
 		fullscreenButton: byId<HTMLButtonElement>('fullscreen'),
+		panelToggle: byId<HTMLButtonElement>('panel-toggle'),
 		remoteControls: byId<HTMLFieldSetElement>('remote-controls'),
 		shortcut: byId<HTMLSelectElement>('shortcut'),
 		sendShortcut: byId<HTMLButtonElement>('send-shortcut'),
@@ -242,6 +245,7 @@ function collect(): Elements {
 		fps: byId<HTMLSelectElement>('fps'),
 		viewMode: byId<HTMLSelectElement>('view-mode'),
 		controlNote: byId('control-note'),
+		shortcutNote: byId('shortcut-note'),
 		transport: byId('transport'),
 	}
 }
@@ -445,6 +449,7 @@ class App {
 		elements.credentialCancel.addEventListener('click', () => this.cancelCredential())
 		elements.disconnectButton.addEventListener('click', () => this.stop('已断开'))
 		elements.fullscreenButton.addEventListener('click', () => void this.toggleFullscreen())
+		elements.panelToggle.addEventListener('click', () => this.setCompactMode(!this.compactMode()))
 	}
 
 	private bindControls(): void {
@@ -519,10 +524,17 @@ class App {
 		e.applyResolution.disabled = choices.length < 2
 		e.resolutionSelect.disabled = !choices.length
 		e.restoreResolution.disabled = !current?.originalResolution?.width || !current?.originalResolution?.height
+		const unavailable: string[] = []
 		for (const option of Array.from(e.shortcut.options)) {
 			const spec = SHORTCUTS.find(item => item.id === option.value)
-			option.disabled = !!((spec?.windowsOnly && info.platform !== 'Windows') || (spec?.sas && !info.sasEnabled))
+			const reason = shortcutUnavailableReason(option.value, info)
+			option.disabled = !!reason
+			option.textContent = `${spec?.label ?? option.value}${reason ? '（不可用）' : ''}`
+			option.title = reason ?? ''
+			if (reason) unavailable.push(`${spec?.label ?? option.value}：${reason}`)
 		}
+		e.shortcutNote.hidden = !unavailable.length
+		e.shortcutNote.textContent = unavailable.join('\n')
 		if (e.shortcut.selectedOptions[0]?.disabled) e.shortcut.value = 'alt-tab'
 		if (!info.resolutions?.resolutions.length) e.controlNote.textContent = '对端未上报可选分辨率；可用恢复原始（若有）或本地适应窗口。'
 	}
@@ -561,7 +573,20 @@ class App {
 		}
 
 		this.serverKey = this.resolveServerKey()
-		if (this.serverKey) {
+		// 隔离模式：页面可能是登录前打开的，meta 里没有 Key。登录后必须重新取一次
+		// 当前账号的公钥，否则会拿空 Key 去连接、或者沿用上一个账号的残留。
+		if (this.accountIsolation()) {
+			try {
+				const connection = await api<{ publicKey?: string }>('/api/account/connection')
+				const fresh = connection.publicKey?.trim() ?? ''
+				if (fresh) {
+					this.serverKey = fresh
+				}
+			} catch (error) {
+				notes.push(`加载账号 Key 失败：${describe(error)}`)
+			}
+		}
+		if (this.serverKey && !this.accountIsolation()) {
 			try {
 				// 账号里的配置被删了也还能连上一次，属于兜底而不是主路径。
 				localStorage.setItem(STORAGE_KEY, this.serverKey)
@@ -594,7 +619,16 @@ class App {
 	 *    时靠它，所以新账号也能连。
 	 * 4. localStorage——上次连成功的那个，只在前面全空时兜底。
 	 */
+	private accountIsolation(): boolean {
+		return document
+			.querySelector('meta[name="rd-account-isolation"]')
+			?.getAttribute('content') === '1'
+	}
+
 	private resolveServerKey(): string {
+		if (this.accountIsolation()) {
+			return document.querySelector('meta[name="rd-server-key"]')?.getAttribute('content')?.trim() ?? ''
+		}
 		const preset = this.params.get('key')?.trim()
 		if (preset) {
 			return preset
@@ -1068,6 +1102,9 @@ class App {
 		}
 		this.phase = 'connected'
 		this.elements.remoteControls.disabled = false
+		// 连上就把设备栏和控制条让给画面；页脚的按钮保留手动展开入口。
+		this.elements.panelToggle.disabled = false
+		this.setCompactMode(true)
 		this.showHint(null)
 		// 连上了就别把密码留在 DOM 里。
 		this.elements.credentialPassword.value = ''
@@ -1080,6 +1117,10 @@ class App {
 		this.phase = 'idle'
 		this.peerInfo = null
 		this.elements.remoteControls.disabled = true
+		this.elements.panelToggle.disabled = true
+		this.elements.shortcutNote.hidden = true
+		this.elements.shortcutNote.textContent = ''
+		this.setCompactMode(false)
 		this.elements.transport.textContent = ''
 		this.elements.controlNote.textContent = '分辨率修改作用于远端桌面；本地显示只调整网页缩放。'
 		this.pressedKeys.clear()
@@ -1121,6 +1162,22 @@ class App {
 			return
 		}
 		await this.elements.stage.requestFullscreen().catch(() => undefined)
+	}
+
+	private compactMode(): boolean {
+		return this.elements.app.classList.contains('compact')
+	}
+
+	/**
+	 * 紧凑模式只改可见性，不解绑事件、不销毁控件：断开后要原样恢复，
+	 * 连接期间的远控选择项也得留着，不能因为手动展开一次就全重置。
+	 */
+	private setCompactMode(compact: boolean): void {
+		const { app, panelToggle } = this.elements
+		app.classList.toggle('compact', compact)
+		panelToggle.textContent = compact ? '展开面板' : '收起面板'
+		panelToggle.setAttribute('aria-expanded', String(!compact))
+		panelToggle.title = compact ? '展开左侧设备栏和顶部控制条' : '收起左侧设备栏和顶部控制条'
 	}
 
 	// --- 在线状态 -----------------------------------------------------------

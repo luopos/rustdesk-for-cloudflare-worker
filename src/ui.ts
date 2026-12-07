@@ -12,11 +12,7 @@ export interface ConsoleOptions {
 	host: string
 	/** 当前部署的源地址。同上。 */
 	origin: string
-	/**
-	 * 服务器的 Ed25519 公钥（base64），注入成页面里的 `rd-server-key` meta，
-	 * 供「网页连接」拼 `key` 参数。当前是可选参数，内部兜底成空串，
-	 * 等调用方都传上之后可以收紧成必填。
-	 */
+	/** 当前登录账号的 Ed25519 公钥（base64），只注入 meta，绝不拼进 URL。 */
 	serverKey?: string
 }
 
@@ -174,6 +170,15 @@ main { padding: 0 20px 60px; }
 .form-actions { display: flex; gap: 8px; margin-top: 4px; }
 .note-line { color: var(--muted); font-size: 12.5px; }
 .copy-hint { color: var(--ok); font-size: 12px; }
+.copy-hint.error { color: var(--danger); }
+.settings-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.settings-field { display: grid; grid-template-columns: minmax(120px, 170px) minmax(0, 1fr) auto; gap: 10px; align-items: center; }
+.settings-field label { margin: 0; }
+.settings-field input[readonly] { user-select: text; cursor: text; }
+@media (max-width: 640px) {
+	.settings-field { grid-template-columns: minmax(0, 1fr) auto; }
+	.settings-field label { grid-column: 1 / -1; }
+}
 /* --- 设备密码字段 --- */
 .pwd-field input[type=password] { letter-spacing: 1px; }
 .pwd-field input[type=password]:disabled { opacity: .55; }
@@ -209,20 +214,26 @@ footer a { color: #6e7a88; }
 		/** 管理员在「设置」里关掉注册后，登录页就不再显示注册页签。 */
 		allowRegistration: true,
 		userCount: 0,
+		connection: null,
+		connectionLoading: false,
+		connectionError: '',
 		loading: false,
 		error: '',
 		notice: '',
+		noticeError: false,
 		peerForm: null,
 		query: '',
 		favOnly: false,
 		refreshedAt: 0
 	};
 
-	// 服务器公钥由服务端渲染进 <meta name="rd-server-key">，前端只读不改。
+	// 账号切换会使旧请求/剪贴板回调失效，防止前一个账号的配置重新写回页面。
+	var accountEpoch = 0;
+	var connectionRequest = 0;
+	var noticeTimer = null;
 	var meta = typeof document.querySelector === 'function'
 		? document.querySelector('meta[name="rd-server-key"]')
 		: null;
-	var SERVER_KEY = meta ? (meta.getAttribute('content') || '') : '';
 
 	// --- DOM 小工具 ---------------------------------------------------------
 	/**
@@ -298,9 +309,34 @@ footer a { color: #6e7a88; }
 		});
 	}
 
+	function setUser(user) {
+		accountEpoch += 1;
+		connectionRequest += 1;
+		if (noticeTimer !== null) clearTimeout(noticeTimer);
+		noticeTimer = null;
+		state.user = user || null;
+		state.connection = null;
+		state.connectionLoading = false;
+		state.connectionError = '';
+		state.userCount = 0;
+		state.peers = [];
+		state.online = [];
+		state.known = [];
+		state.peerForm = null;
+		state.tab = 'peers';
+		state.query = '';
+		state.favOnly = false;
+		state.loading = false;
+		state.error = '';
+		state.notice = '';
+		state.noticeError = false;
+		// /client 在服务端读取当前账号公钥；控制台不使用可能过期的 meta。
+		if (meta) meta.setAttribute('content', '');
+	}
+
 	function reportError(err) {
 		if (err && err.status === 401) {
-			state.user = null;
+			setUser(null);
 			render();
 			return;
 		}
@@ -309,36 +345,62 @@ footer a { color: #6e7a88; }
 	}
 
 	function copyText(text, label) {
-		var done = function () {
-			state.notice = (label || '已复制') + ' ✓';
+		var epoch = accountEpoch;
+		var finish = function (success) {
+			if (!state.user || epoch !== accountEpoch) return;
+			if (noticeTimer !== null) clearTimeout(noticeTimer);
+			state.notice = success ? (label || '已复制') + ' ✓' : '复制失败，请选中文本后手动复制。';
+			state.noticeError = !success;
 			render();
-			setTimeout(function () { state.notice = ''; render(); }, 1800);
+			noticeTimer = setTimeout(function () {
+				if (epoch !== accountEpoch) return;
+				state.notice = '';
+				state.noticeError = false;
+				noticeTimer = null;
+				render();
+			}, success ? 1800 : 5000);
 		};
-		if (navigator.clipboard && navigator.clipboard.writeText) {
-			navigator.clipboard.writeText(text).then(done, function () { fallbackCopy(text, done); });
-		} else {
-			fallbackCopy(text, done);
+		var fallback = function () {
+			if (!state.user || epoch !== accountEpoch) return;
+			try { fallbackCopy(text, function () { finish(true); }, function () { finish(false); }); }
+			catch (e) { finish(false); }
+		};
+		var clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : null;
+		if (clipboard && typeof clipboard.writeText === 'function') {
+			try {
+				return Promise.resolve(clipboard.writeText(text)).then(function () { finish(true); }, fallback);
+			} catch (e) { /* 同步抛错也走兼容复制。 */ }
 		}
+		fallback();
 	}
 
-	function fallbackCopy(text, done) {
-		var area = h('textarea', { style: 'position:fixed;left:-9999px;top:0' });
+	function fallbackCopy(text, done, fail) {
+		if (typeof document === 'undefined' || !document.body) { fail(); return; }
+		var area = h('textarea', { style: 'position:fixed;left:-9999px;top:0', readonly: true });
 		area.value = text;
-		document.body.appendChild(area);
-		area.select();
-		try { document.execCommand('copy'); } catch (e) { /* 忽略 */ }
-		document.body.removeChild(area);
-		done();
+		var success = false;
+		try {
+			document.body.appendChild(area);
+			area.focus();
+			area.select();
+			if (typeof area.setSelectionRange === 'function') area.setSelectionRange(0, area.value.length);
+			success = typeof document.execCommand === 'function' && document.execCommand('copy') === true;
+		} catch (e) { /* 失败时保留可见字段，提示手动复制。 */ }
+		finally { if (area.parentNode) area.parentNode.removeChild(area); }
+		if (success) done();
+		else fail();
 	}
 
 	// --- 数据加载 -----------------------------------------------------------
 	function loadAll() {
+		var epoch = accountEpoch;
 		state.loading = true;
 		state.error = '';
 		return Promise.all([
 			api('/peers'),
 			api('/online')
 		]).then(function (results) {
+			if (!state.user || epoch !== accountEpoch) return;
 			state.peers = results[0].peers || [];
 			state.online = results[1].peers || [];
 			state.known = results[1].known || [];
@@ -346,6 +408,7 @@ footer a { color: #6e7a88; }
 			state.loading = false;
 			render();
 		}).catch(function (err) {
+			if (!state.user || epoch !== accountEpoch) return;
 			state.loading = false;
 			reportError(err);
 		});
@@ -353,11 +416,11 @@ footer a { color: #6e7a88; }
 
 	function loadUser() {
 		return api('/auth/me').then(function (data) {
-			state.user = data.user;
+			setUser(data.user);
 			render();
-			return loadAll();
+			return state.user ? loadAll() : null;
 		}).catch(function () {
-			state.user = null;
+			setUser(null);
 			render();
 		});
 	}
@@ -421,8 +484,7 @@ footer a { color: #6e7a88; }
 			if (state.authMode === 'register') payload.displayName = nameInput.value;
 			var path = state.authMode === 'login' ? '/auth/login' : '/auth/register';
 			api(path, { method: 'POST', body: payload }).then(function (data) {
-				state.user = data.user;
-				state.tab = 'peers';
+				setUser(data.user);
 				state.error = '';
 				render();
 				loadAll();
@@ -668,6 +730,7 @@ footer a { color: #6e7a88; }
 				state.peerForm = null;
 				state.error = '';
 				state.notice = '已保存 ✓';
+				state.noticeError = false;
 				return loadAll();
 			}).catch(function (err) {
 				if (!metadataSaved && err && err.status === 401) {
@@ -707,14 +770,9 @@ footer a { color: #6e7a88; }
 		]);
 	}
 
-	/**
-	 * 拼网页客户端的链接。服务器 Key 来自页面注入的 rd-server-key meta，
-	 * 控制台本来就是单中继的；没有 Key 就只带 ID，让用户在客户端页面上自己填。
-	 */
+	/** 公钥由 /client 按当前会话注入，不放 URL，也不复用控制台加载时的账号 Key。 */
 	function webClientUrl(peerId) {
-		var url = '/client?id=' + encodeURIComponent(peerId);
-		if (SERVER_KEY) url += '&key=' + encodeURIComponent(SERVER_KEY);
-		return url;
+		return '/client?id=' + encodeURIComponent(peerId);
 	}
 
 	function peerMatches(peer) {
@@ -739,8 +797,7 @@ footer a { color: #6e7a88; }
 		if (peer.favorite) badges.push(h('span', { class: 'badge fav', text: '★ 收藏' }));
 
 		var actions = [];
-		// 网页客户端要两样东西：设备 ID 和服务器 Key。Key 来自页面上的
-		// rd-server-key meta，没有就让用户在页面上自己填。
+		// 链接只传设备 ID，网页客户端自己从当前登录会话读取账号公钥。
 		actions.push(h('a', {
 			class: 'btn sm primary',
 			text: '网页连接',
@@ -932,70 +989,199 @@ footer a { color: #6e7a88; }
 		return children;
 	}
 
-	// --- 设置（仅管理员） ---------------------------------------------------
+	// --- 设置：所有登录账号均可查看自己的配置，注册开关仍仅管理员可见。 ---------
+	function loadConnection() {
+		if (!state.user) return Promise.resolve();
+		var epoch = accountEpoch;
+		var request = ++connectionRequest;
+		state.connection = null;
+		state.connectionLoading = true;
+		state.connectionError = '';
+		render();
+		return api('/account/connection').then(function (data) {
+			if (!state.user || epoch !== accountEpoch || request !== connectionRequest) return;
+			var fields = ['idServer', 'relayServer', 'apiServer', 'publicKey'];
+			var options = data && data.clientOptions;
+			if (!data || fields.some(function (key) { return typeof data[key] !== 'string'; }) ||
+				typeof data.websocket !== 'boolean' || typeof data.accountIsolation !== 'boolean' ||
+				typeof data.bindingRequired !== 'boolean' || !options ||
+				typeof options['allow-websocket'] !== 'string' || typeof options['enable-webrtc'] !== 'string') {
+				throw new Error('服务器返回的连接配置不完整，请重试。');
+			}
+			// 只保存明确需要展示的公有字段，不透传返回对象里的其它属性。
+			state.connection = {
+				idServer: data.idServer,
+				relayServer: data.relayServer,
+				apiServer: data.apiServer,
+				publicKey: data.publicKey,
+				websocket: data.websocket,
+				accountIsolation: data.accountIsolation,
+				bindingRequired: data.bindingRequired,
+				clientOptions: {
+					'allow-websocket': options['allow-websocket'],
+					'enable-webrtc': options['enable-webrtc']
+				}
+			};
+			state.connectionLoading = false;
+			render();
+		}).catch(function (err) {
+			if (!state.user || epoch !== accountEpoch || request !== connectionRequest) return;
+			state.connectionLoading = false;
+			state.connection = null;
+			if (err && err.status === 401) { reportError(err); return; }
+			state.connectionError = '连接配置加载失败，请重试。';
+			render();
+		});
+	}
+
 	function loadAdminSettings() {
+		if (!state.user || !state.user.isAdmin) return Promise.resolve();
+		var epoch = accountEpoch;
 		return api('/admin/settings').then(function (data) {
+			if (!state.user || epoch !== accountEpoch) return;
 			state.allowRegistration = data.allowRegistration !== false;
 			state.userCount = data.userCount || 0;
 			render();
-		}).catch(reportError);
+		}).catch(function (err) {
+			if (state.user && epoch === accountEpoch) reportError(err);
+		});
+	}
+
+	function loadSettings() {
+		return Promise.all([loadConnection(), loadAdminSettings()]);
+	}
+
+	function connectionConfigText(config) {
+		return [
+			'ID Server: ' + config.idServer,
+			'Relay Server: ' + config.relayServer,
+			'API Server: ' + config.apiServer,
+			'Key: ' + config.publicKey,
+			'allow-websocket=' + config.clientOptions['allow-websocket'],
+			'enable-webrtc=' + config.clientOptions['enable-webrtc']
+		].join('\\n');
+	}
+
+	function renderConnectionSettings() {
+		var config = state.connection;
+		var children = [
+			h('div', { class: 'card-head' }, [
+				h('span', { class: 'card-title', text: '中继服务器配置（当前账号）' }),
+				h('div', { class: 'card-actions' }, [
+					h('button', {
+						class: 'btn sm ghost', text: '重新加载', disabled: state.connectionLoading,
+						onclick: function () { loadConnection(); }
+					}),
+					h('button', {
+						class: 'btn sm primary', text: '复制整套配置', disabled: !config || !config.publicKey || state.connectionLoading,
+						onclick: function () {
+							if (state.connection === config && config && config.publicKey) copyText(connectionConfigText(config), '整套配置已复制');
+						}
+					})
+				])
+			]),
+			h('p', { class: 'note-line', text: '在 RustDesk 客户端「设置 → 网络 → ID/中继服务器」中填写以下参数。整套复制为纯文本，按字段填写即可。' })
+		];
+		if (state.connectionLoading) {
+			children.push(h('div', { class: 'note-line', role: 'status', text: '正在加载当前账号的连接配置…' }));
+		} else if (state.connectionError) {
+			children.push(h('div', { class: 'err', role: 'alert', text: state.connectionError }));
+			children.push(h('button', { class: 'btn sm', text: '重试', onclick: function () { loadConnection(); } }));
+		} else if (!config) {
+			children.push(h('button', { class: 'btn sm', text: '加载连接配置', onclick: function () { loadConnection(); } }));
+		} else {
+			var configField = function (name, label, value) {
+				var input = h('input', {
+					id: 'connection-' + name, type: 'text', class: 'mono', readonly: true,
+					autocomplete: 'off', spellcheck: 'false', placeholder: '未配置',
+					onfocus: function () { input.select(); }
+				});
+				input.value = value;
+				return h('div', { class: 'settings-field' }, [
+					h('label', { for: 'connection-' + name, text: label }), input,
+					h('button', {
+						class: 'btn sm ghost', text: '复制', 'aria-label': '复制 ' + label, disabled: !value,
+						onclick: function () { if (state.connection === config && value) copyText(value, '已复制：' + label); }
+					})
+				]);
+			};
+			children.push(h('div', { class: 'settings-fields' }, [
+				configField('idServer', 'ID 服务器', config.idServer),
+				configField('relayServer', '中继服务器', config.relayServer),
+				configField('apiServer', 'API 服务器', config.apiServer),
+				configField('publicKey', config.accountIsolation ? 'Key（账号 Ed25519 公钥）' : 'Key（部署公钥）', config.publicKey),
+				configField('websocket', '允许 WebSocket', 'allow-websocket=' + config.clientOptions['allow-websocket']),
+				configField('webrtc', '启用 WebRTC', 'enable-webrtc=' + config.clientOptions['enable-webrtc'])
+			]));
+			children.push(h('p', { class: 'hint', text: config.accountIsolation
+				? 'Key 是填写到客户端 Key 栏的 Ed25519 公钥，不是私钥或密码。每个注册账号有独立 Key；两台设备必须填写同一个账号的 Key。'
+				: '当前是兼容模式，Key 为部署的验签公钥，不代表独立账号隔离；请按部署要求配置客户端。' }));
+			if (!config.publicKey) children.push(h('p', { class: 'err', role: 'alert', text: '当前部署未提供可展示的公钥，无法复制整套配置。请联系部署管理员确认连接 Key。' }));
+			children.push(h('div', { class: 'row', style: 'margin-top:12px' }, [
+				h('span', { class: 'badge ' + (config.websocket ? 'on' : 'off'), text: config.websocket ? 'WebSocket：已启用' : 'WebSocket：未启用' }),
+				h('span', { class: 'badge ' + (config.accountIsolation ? 'on' : 'off'), text: config.accountIsolation ? '账号隔离：已启用' : '账号隔离：未启用（兼容模式）' }),
+				h('span', { class: 'badge ' + (config.bindingRequired ? 'on' : 'off'), text: config.bindingRequired ? '设备绑定：必须绑定到当前账号' : '设备绑定：当前未强制' })
+			]));
+			if (config.bindingRequired) children.push(h('p', { class: 'hint', text: '被控端需先在本站登录一次完成设备绑定，再使用本账号的 Key 连接；只复制配置不会自动完成绑定。' }));
+		}
+		return h('section', { class: 'card', 'aria-label': '当前账号连接配置', 'aria-busy': state.connectionLoading ? 'true' : 'false' }, children);
 	}
 
 	function renderSettings() {
-		if (!state.user.isAdmin) {
-			return [h('div', { class: 'empty', text: '只有管理员能看这一页。' })];
-		}
-
-		var box = h('input', { type: 'checkbox' });
-		box.checked = state.allowRegistration;
-		box.addEventListener('change', function () {
-			var next = box.checked;
-			api('/admin/settings', { method: 'PATCH', body: { allowRegistration: next } })
-				.then(function (data) {
-					state.allowRegistration = data.allowRegistration !== false;
-					state.notice = '已保存 ✓';
-					render();
-				})
-				.catch(function (err) {
-					box.checked = !next;
-					reportError(err);
-				});
-		});
-
-		return [
-			h('div', { class: 'toolbar' }, [
-				h('div', { class: 'spacer' }),
-				h('span', { class: 'note-line', text: '已注册账号 ' + state.userCount + ' 个' })
-			]),
-			h('div', { class: 'card' }, [
-				h('div', { class: 'card-head' }, [
-					h('span', { class: 'card-title', text: '开放注册' }),
-					h('span', {
-						class: 'badge ' + (state.allowRegistration ? 'on' : 'off'),
-						text: state.allowRegistration ? '已开启' : '已关闭'
-					})
-				]),
-				h('div', { class: 'card-body' }, [
-					h('div', { class: 'note-line', text: state.allowRegistration
-						? '任何人都可以自己注册账号。关掉之后登录页不再显示注册入口，接口也会拒绝新注册。'
-						: '注册已关闭。新账号只能由你在 D1 里手动创建，或临时重新打开这个开关。'
-					}),
-					h('label', { class: 'check', style: 'margin-top:10px' }, [
-						box,
-						h('span', { text: '允许新用户注册' })
-					])
-				])
-			]),
+		var children = [
+			renderConnectionSettings(),
 			h('div', { class: 'card' }, [
 				h('div', { class: 'card-head' }, [h('span', { class: 'card-title', text: '账号' })]),
 				h('div', { class: 'card-body' }, [
 					h('div', { class: 'kv' }, [h('b', { text: '用户名' }), h('span', { class: 'mono', text: state.user.username })]),
 					h('div', { class: 'kv' }, [h('b', { text: '角色' }), h('span', { text: state.user.isAdmin ? '管理员' : '普通用户' })])
 				])
-			]),
-			h('div', { class: 'note-line', style: 'margin-top:6px', text:
-				'忘了管理员密码只能改库：UPDATE users SET password_hash = ... 或把某个账号 UPDATE users SET is_admin = 1。' })
+			])
 		];
+		if (!state.user.isAdmin) return children;
+
+		var box = h('input', { type: 'checkbox', 'aria-label': '允许新用户注册' });
+		box.checked = state.allowRegistration;
+		box.addEventListener('change', function () {
+			var epoch = accountEpoch;
+			var next = box.checked;
+			box.disabled = true;
+			api('/admin/settings', { method: 'PATCH', body: { allowRegistration: next } })
+				.then(function (data) {
+					if (!state.user || epoch !== accountEpoch) return;
+					state.allowRegistration = data.allowRegistration !== false;
+					state.error = '';
+					state.notice = '已保存 ✓';
+					state.noticeError = false;
+					render();
+				})
+				.catch(function (err) {
+					if (!state.user || epoch !== accountEpoch) return;
+					box.checked = !next;
+					box.disabled = false;
+					reportError(err);
+				});
+		});
+		children.push(h('div', { class: 'toolbar' }, [
+			h('div', { class: 'spacer' }),
+			h('span', { class: 'note-line', text: '已注册账号 ' + state.userCount + ' 个' })
+		]));
+		children.push(h('div', { class: 'card' }, [
+			h('div', { class: 'card-head' }, [
+				h('span', { class: 'card-title', text: '开放注册（管理员）' }),
+				h('span', { class: 'badge ' + (state.allowRegistration ? 'on' : 'off'), text: state.allowRegistration ? '已开启' : '已关闭' })
+			]),
+			h('div', { class: 'card-body' }, [
+				h('div', { class: 'note-line', text: state.allowRegistration
+					? '任何人都可以自己注册账号。关掉之后登录页不再显示注册入口，接口也会拒绝新注册。'
+					: '注册已关闭。新账号只能由你在 D1 里手动创建，或临时重新打开这个开关。'
+				}),
+				h('label', { class: 'check', style: 'margin-top:10px' }, [box, h('span', { text: '允许新用户注册' })])
+			])
+		]));
+		children.push(h('div', { class: 'note-line', style: 'margin-top:6px', text:
+			'忘了管理员密码只能改库：UPDATE users SET password_hash = ... 或把某个账号 UPDATE users SET is_admin = 1。' }));
+		return children;
 	}
 
 	// --- 主渲染 -------------------------------------------------------------
@@ -1003,7 +1189,7 @@ footer a { color: #6e7a88; }
 		{ key: 'peers', label: '地址簿' },
 		{ key: 'discovered', label: '已发现' },
 		{ key: 'accessible', label: '可访问的设备' },
-		{ key: 'settings', label: '设置', adminOnly: true, countable: false }
+		{ key: 'settings', label: '设置', countable: false }
 	];
 
 	function visibleTabs() {
@@ -1032,7 +1218,7 @@ footer a { color: #6e7a88; }
 		else content = renderPeers();
 
 		var notice = state.notice
-			? h('span', { class: 'copy-hint', text: state.notice })
+			? h('span', { class: 'copy-hint' + (state.noticeError ? ' error' : ''), role: state.noticeError ? 'alert' : 'status', text: state.notice })
 			: null;
 
 		return h('div', null, [
@@ -1052,18 +1238,14 @@ footer a { color: #6e7a88; }
 				h('button', {
 					class: 'btn sm ghost',
 					text: '刷新',
-					onclick: function () { loadAll(); }
+					onclick: function () { if (state.tab === 'settings') loadSettings(); else loadAll(); }
 				}),
 				h('button', {
 					class: 'btn sm ghost',
 					text: '退出',
 					onclick: function () {
 						api('/auth/logout', { method: 'POST', body: {} }).then(function () {
-							state.user = null;
-							state.tab = 'peers';
-							state.peers = [];
-							state.online = [];
-							state.known = [];
+							setUser(null);
 							render();
 						}).catch(reportError);
 					}
@@ -1076,7 +1258,7 @@ footer a { color: #6e7a88; }
 					onclick: function () {
 						state.tab = tab.key;
 						state.error = '';
-						if (tab.key === 'settings') loadAdminSettings();
+						if (tab.key === 'settings') loadSettings();
 						else render();
 					}
 				}, tab.countable === false ? null : [h('span', { class: 'count', text: String(tabCount(tab.key)) })]);
@@ -1087,7 +1269,7 @@ footer a { color: #6e7a88; }
 			]),
 			h('footer', null, [
 				'数据只存在你自己的 D1 里 · ',
-				h('a', { href: 'https://github.com/LimeFinance-org/rustdesk-for-cloudflare-worker', target: '_blank', rel: 'noreferrer', text: '项目源码' })
+				h('a', { href: 'https://github.com/luopos/rustdesk-for-cloudflare-worker', target: '_blank', rel: 'noreferrer', text: '项目源码' })
 			])
 		]);
 	}
@@ -1102,7 +1284,9 @@ footer a { color: #6e7a88; }
 	setInterval(function () {
 		if (!state.user) return;
 		if (state.tab !== 'discovered' && state.tab !== 'accessible' && state.tab !== 'peers') return;
+		var epoch = accountEpoch;
 		api('/online').then(function (data) {
+			if (!state.user || epoch !== accountEpoch) return;
 			state.online = data.peers || [];
 			state.known = data.known || [];
 			render();

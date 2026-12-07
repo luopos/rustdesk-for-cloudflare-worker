@@ -24,6 +24,8 @@ export interface WebClientPageOptions {
 	 * 有它兜底，账号里一条「服务器配置」都没存时网页客户端也能连。
 	 */
 	serverKey: string
+	/** 隔离模式禁止 URL/localStorage 的旧 Key 覆盖当前登录账号。 */
+	accountIsolation?: boolean
 }
 
 /** 属性值转义：Key 是 base64，但 HTML 里拼属性就按 HTML 的规矩来，别赌字符集。 */
@@ -46,6 +48,7 @@ export function renderWebClient(options: WebClientPageOptions): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="rd-server-key" content="${escapeHtmlAttribute(serverKey)}">
+<meta name="rd-account-isolation" content="${options.accountIsolation ? '1' : '0'}">
 <title>网页客户端 · ${host}</title>
 <style>
 :root {
@@ -115,6 +118,10 @@ a.btn { display: inline-block; text-decoration: none; line-height: 1.5; }
 /* --- 主界面：左侧设备列表 + 右侧画面 --- */
 #app { height: 100%; display: flex; flex-direction: column; }
 #layout { flex: 1; min-height: 0; display: flex; }
+/* 连接成功后切到紧凑模式：只收起左侧设备栏和顶部控制条，画面区占满。
+   页脚保留状态、断开和展开入口，否则收起后就没法自己恢复了。 */
+#app.compact #sidebar,
+#app.compact #remote-controls { display: none; }
 
 #sidebar {
 	width: 264px; flex: none;
@@ -222,6 +229,8 @@ a.btn { display: inline-block; text-decoration: none; line-height: 1.5; }
 .control-line label { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); }
 .control-line select { min-width: 90px; max-width: 220px; background: #12141a; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px; font: inherit; }
 #control-note { margin-top: 6px; font-size: 11px; color: var(--muted); min-height: 18px; }
+#shortcut option:disabled { color: #8b94a5; }
+#shortcut-note { margin-top: 6px; font-size: 12px; color: #fbbf24; white-space: pre-line; }
 /* 通道文字要能自己说明为什么没直连，光靠 hover 的 title 用户看不到。 */
 #transport { color: #93c5fd; font-size: 11px; max-width: 46vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #transport.fallback { color: #fbbf24; }
@@ -338,6 +347,7 @@ footer .spacer { flex: 1; }
 					<label>本地显示 <select id="view-mode"><option value="fit">适应窗口</option><option value="actual">原始大小 1:1</option></select></label>
 				</div>
 				<div id="control-note" role="status" aria-live="polite">分辨率修改作用于远端桌面；本地显示只调整网页缩放。</div>
+				<div id="shortcut-note" role="status" aria-live="polite" hidden></div>
 			</fieldset>
 			<div id="stage">
 				<div id="banner" hidden></div>
@@ -354,6 +364,7 @@ footer .spacer { flex: 1; }
 		<span class="status" id="status">未连接</span>
 		<span id="transport" title="实际数据通道"></span>
 		<span class="spacer"></span>
+		<button id="panel-toggle" class="btn ghost sm" type="button" aria-controls="sidebar remote-controls" aria-expanded="true" title="收起或展开左侧设备栏与顶部控制条" disabled>收起面板</button>
 		<button id="fullscreen" class="btn ghost sm" type="button">全屏</button>
 		<button id="disconnect" class="btn ghost sm" type="button" disabled>断开</button>
 	</footer>

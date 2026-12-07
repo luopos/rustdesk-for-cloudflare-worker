@@ -25,6 +25,17 @@ export const SHORTCUTS: Array<{ id: string; label: string; windowsOnly?: boolean
 	({ key, modifiers, ...shortcut }) => shortcut,
 )
 
+/** 页面和实际发送共用同一条规则，避免菜单放行但会话拒绝。 */
+export function shortcutUnavailableReason(id: string, info: Pick<message.PeerInfo, 'platform' | 'sasEnabled'>): string | null {
+	const shortcut = SHORTCUTS.find(item => item.id === id)
+	if (!shortcut) return '未知快捷键'
+	const platform = info.platform.trim().toLowerCase()
+	const windows = platform === 'windows' || platform.startsWith('windows ') || platform === 'win32' || platform === 'win64'
+	if (shortcut.windowsOnly && !windows) return `仅适用于 Windows（对端：${info.platform.trim() || '未上报平台'}）`
+	if (shortcut.sas && !info.sasEnabled) return '对端未启用安全注意序列；需要安装服务并允许 Ctrl+Alt+Del，完成后重新连接'
+	return null
+}
+
 export function shortcutEvents(id: string): message.KeyEvent[] {
 	const shortcut = definitions.find((entry) => entry.id === id)
 	if (!shortcut) throw new RangeError('未知快捷键')

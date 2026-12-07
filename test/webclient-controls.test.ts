@@ -6,6 +6,7 @@ import {
 	resolutionChoices,
 	resolutionRequest,
 	shortcutEvents,
+	shortcutUnavailableReason,
 	switchDisplayRequest,
 } from '../src/webclient/controls'
 
@@ -127,6 +128,41 @@ describe('快捷键纯协议', () => {
 		const fresh = shortcutEvents('ctrl-shift-esc')
 		expect(fresh[0].modifiers).toEqual([message.ControlKey.Control, message.ControlKey.Shift])
 		expect(fresh[1].union).toEqual({ oneofKind: 'controlKey', controlKey: message.ControlKey.Shift })
+	})
+})
+
+describe('快捷键可用性', () => {
+	const windows = (sasEnabled: boolean) => message.PeerInfo.create({ platform: 'Windows', sasEnabled })
+
+	it('Windows 且 SAS 可用时全部快捷键放行', () => {
+		for (const { id } of SHORTCUTS) expect(shortcutUnavailableReason(id, windows(true))).toBeNull()
+	})
+
+	it('平台值大小写不敏感，Windows 别名也认可', () => {
+		for (const platform of ['Windows', 'windows', 'Windows 10', 'Windows Server 2022', 'WIN32', 'win64']) {
+			expect(shortcutUnavailableReason('win-d', message.PeerInfo.create({ platform }))).toBeNull()
+		}
+	})
+
+	it('非 Windows 对端只禁用 Windows 专属项', () => {
+		const linux = message.PeerInfo.create({ platform: 'Linux' })
+		expect(shortcutUnavailableReason('win', linux)).toContain('仅适用于 Windows')
+		expect(shortcutUnavailableReason('win', linux)).toContain('对端：Linux')
+		expect(shortcutUnavailableReason('ctrl-shift-esc', linux)).toContain('仅适用于 Windows')
+		expect(shortcutUnavailableReason('alt-tab', linux)).toBeNull()
+		expect(shortcutUnavailableReason('ctrl-c', linux)).toBeNull()
+		expect(shortcutUnavailableReason('win', message.PeerInfo.create())).toContain('未上报平台')
+	})
+
+	it('Windows 未启用 SAS 时只禁用 Ctrl+Alt+Del', () => {
+		const info = windows(false)
+		expect(shortcutUnavailableReason('ctrl-alt-del', info)).toContain('安全注意序列')
+		expect(shortcutUnavailableReason('ctrl-shift-esc', info)).toBeNull()
+		expect(shortcutUnavailableReason('alt-tab', info)).toBeNull()
+	})
+
+	it('未知快捷键给出明确原因', () => {
+		expect(shortcutUnavailableReason('nope', windows(true))).toBe('未知快捷键')
 	})
 })
 
