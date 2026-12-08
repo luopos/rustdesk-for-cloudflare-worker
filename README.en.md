@@ -1,6 +1,6 @@
 <div align="right">
 
-**English** | [中文](README.md)
+**English** | [中文](README.md) | [AI deploy prompt](docs/AI_DEPLOY_PROMPT.md)
 
 </div>
 
