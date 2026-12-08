@@ -279,6 +279,29 @@ function relayRequest(
 	})
 }
 
+/**
+ * The controller's native `request_relay()` frame: it carries the access token
+ * and the caller's `secure` flag. Distinct from `relayRequest()`, which is what
+ * an endpoint writes to hbbr after the rendezvous step.
+ */
+function nativeRelayRequest(
+	id: string,
+	uuid: string,
+	token: string,
+	secure: boolean,
+): rendezvous.RendezvousMessage['union'] {
+	return {
+		oneofKind: 'requestRelay',
+		requestRelay: rendezvous.RequestRelay.create({
+			id,
+			uuid,
+			token,
+			secure,
+			relayServer: 'relay.example.test',
+		}),
+	}
+}
+
 async function allocateRelay(
 	stub: DurableObjectStub,
 	account: Account,
@@ -891,6 +914,91 @@ describe('relay pairing is namespaced by account', () => {
 		}
 	})
 
+	it('pairs the full classic non-WebRTC punch relay path', async () => {
+		const alice = await seedAccount('classic-relay-full-path')
+		await bind(alice, 'dev-a', UUID_A)
+		const stub = hbbsStub()
+		const target = await register(stub, 'dev-a', UUID_A_RAW)
+		const controller = await connect(stub)
+
+		send(controller, punchRequest('dev-a', alice.publicKey, alice.token))
+		const reply = await receive(controller)
+		expect(reply.oneofKind).toBe('relayResponse')
+		if (reply.oneofKind !== 'relayResponse') throw new Error('missing relay response')
+		const uuid = reply.relayResponse.uuid
+		expect(uuid).toBeTruthy()
+		const targetRequest = await receive(target)
+		expect(targetRequest.oneofKind).toBe('requestRelay')
+		if (targetRequest.oneofKind === 'requestRelay') {
+			expect(targetRequest.requestRelay.uuid).toBe(uuid)
+		}
+
+		const relayController = await connect(hbbrStub(), '/ws/relay')
+		relayController.socket.send(relayRequest(uuid, alice.publicKey, 'dev-a'))
+		const relayAcceptor = await connect(hbbrStub(), '/ws/relay')
+		relayAcceptor.socket.send(relayRequest(uuid, alice.publicKey, ''))
+		relayController.socket.send(new TextEncoder().encode('CLASSIC-RELAY-PATH'))
+		expect(new TextDecoder().decode(await relayAcceptor.next())).toBe('CLASSIC-RELAY-PATH')
+	})
+
+	it('pairs the full native non-WebRTC relay request path', async () => {
+		const alice = await seedAccount('native-relay-full-path')
+		await bind(alice, 'dev-a', UUID_A)
+		const stub = hbbsStub()
+		const target = await register(stub, 'dev-a', UUID_A_RAW)
+		const controller = await connect(stub)
+		const uuid = `native-${crypto.randomUUID()}`
+
+		// The controller calls request_relay() with secure=false (no signed id).
+		// hbbs must forward that flag unchanged; forcing true makes the target
+		// wait for a PublicKey the controller will never send.
+		send(controller, nativeRelayRequest('dev-a', uuid, alice.token, false))
+		const reply = await receive(controller)
+		expect(reply.oneofKind).toBe('relayResponse')
+		if (reply.oneofKind !== 'relayResponse') throw new Error('missing relay response')
+		expect(reply.relayResponse.refuseReason).toBe('')
+		expect(reply.relayResponse.uuid).toBe(uuid)
+		const targetRequest = await receive(target)
+		expect(targetRequest.oneofKind).toBe('requestRelay')
+		if (targetRequest.oneofKind === 'requestRelay') {
+			expect(targetRequest.requestRelay.uuid).toBe(uuid)
+			expect(targetRequest.requestRelay.secure).toBe(false)
+		}
+
+		const relayController = await connect(hbbrStub(), '/ws/relay')
+		relayController.socket.send(relayRequest(uuid, alice.publicKey, 'dev-a'))
+		const relayAcceptor = await connect(hbbrStub(), '/ws/relay')
+		relayAcceptor.socket.send(relayRequest(uuid, alice.publicKey, ''))
+		relayController.socket.send(new TextEncoder().encode('NATIVE-RELAY-PATH'))
+		expect(new TextDecoder().decode(await relayAcceptor.next())).toBe('NATIVE-RELAY-PATH')
+		relayAcceptor.socket.send(new TextEncoder().encode('NATIVE-RELAY-REPLY'))
+		expect(new TextDecoder().decode(await relayController.next())).toBe('NATIVE-RELAY-REPLY')
+	})
+
+	it('pipelines the identity frame right after RequestRelay without closing', async () => {
+		const alice = await seedAccount('relay-pipelined-identity')
+		await bind(alice, 'dev-a', UUID_A)
+		const stub = hbbrStub()
+		const uuid = `pipelined-${crypto.randomUUID()}`
+		await allocateRelay(stub, alice, uuid, 'dev-a', UUID_A)
+
+		const initiator = await connect(stub, '/ws/relay')
+		initiator.socket.send(relayRequest(uuid, alice.publicKey, 'dev-a'))
+		// A native endpoint immediately follows its relay handshake with a
+		// SignedId frame on the same stream, before hbbr finished the async
+		// ticket/D1 checks. This used to be decoded as a second rendezvous
+		// handshake and closed with 1003 "unsupported relay handshake".
+		initiator.socket.send(new TextEncoder().encode('SIGNED-ID-FRAME'))
+
+		const acceptor = await connect(stub, '/ws/relay')
+		acceptor.socket.send(relayRequest(uuid, alice.publicKey, ''))
+		expect(new TextDecoder().decode(await acceptor.next())).toBe('SIGNED-ID-FRAME')
+		acceptor.socket.send(new TextEncoder().encode('PUBLIC-KEY-FRAME'))
+		expect(new TextDecoder().decode(await initiator.next())).toBe('PUBLIC-KEY-FRAME')
+		expect(initiator.socket.readyState).toBe(WebSocket.OPEN)
+		expect(acceptor.socket.readyState).toBe(WebSocket.OPEN)
+	})
+
 	it('rebrokers a WebRTC relay fallback with a server-issued ticket', async () => {
 		const alice = await seedAccount('rtc-relay-fallback')
 		await bind(alice, 'dev-a', UUID_A)
@@ -910,12 +1018,12 @@ describe('relay pairing is namespaced by account', () => {
 		// before the Worker can authorize it.
 		const racedUuid = `raced-${crypto.randomUUID()}`
 		const answerer = await connect(stub)
+		// Native create_relay(initiate=false) answers on a fresh socket with
+		// only socket_addr/version — no id, uuid or relay_server of its own.
 		send(answerer, {
 			oneofKind: 'relayResponse',
 			relayResponse: rendezvous.RelayResponse.create({
 				socketAddr: route,
-				uuid: racedUuid,
-				relayServer: punch.punchHole.relayServer,
 				version: '1.5.3',
 			}),
 		})

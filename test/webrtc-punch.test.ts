@@ -580,7 +580,10 @@ describe('native punch request hardening', () => {
 		if (forwarded.oneofKind === 'requestRelay') {
 			expect(forwarded.requestRelay.uuid).toBe(uuid)
 			expect(forwarded.requestRelay.id).toBe('device-a')
-			expect(forwarded.requestRelay.secure).toBe(true)
+			// Native hbbs forwards the controller's `secure` verbatim. The
+		// controller asked for false here; forcing true would leave the target
+		// waiting for a PublicKey that never comes.
+		expect(forwarded.requestRelay.secure).toBe(false)
 			expect(decodeMangledAddr(forwarded.requestRelay.socketAddr).port).toBeGreaterThan(0)
 		}
 	})

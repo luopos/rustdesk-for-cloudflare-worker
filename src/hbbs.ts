@@ -329,6 +329,13 @@ function readHbbsAttachment(socket: WebSocket): HbbsSocketAttachment | null {
 		&& Number.isFinite(record.connectedAt)
 		&& typeof record.addrHex === 'string'
 		&& record.addrHex.length > 0) {
+		// `relayBrokerUuid` must survive hibernation: without it the same route
+		// re-brokers on the next answer and the controller is handed a second,
+		// unused uuid while the target dials the first one.
+		const relayBrokerUuid = typeof record.relayBrokerUuid === 'string'
+			&& record.relayBrokerUuid.length > 0
+			? record.relayBrokerUuid
+			: undefined
 		return {
 			kind: 'punch',
 			connectedAt: record.connectedAt,
@@ -339,6 +346,7 @@ function readHbbsAttachment(socket: WebSocket): HbbsSocketAttachment | null {
 			authenticatedUserId: typeof record.authenticatedUserId === 'string'
 				? record.authenticatedUserId
 				: '',
+			relayBrokerUuid,
 		}
 	}
 
@@ -609,6 +617,15 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 	 * this two connections of the same uuid could both become the initiator.
 	 */
 	private relayHandshakeQueue: Promise<void> = Promise.resolve()
+	/**
+	 * Per-socket message order. A native endpoint sends `RequestRelay` and then
+	 * immediately pipelines its `SignedId` identity frame on the same stream
+	 * (`rd_server.rs: create_relay_connection_ -> identity_handshake`). Ticket
+	 * checks are async, so without this queue the second frame is inspected
+	 * while the socket is still `pending` and gets closed as an unsupported
+	 * relay handshake — the exact 1003/1006 that looks like "peer closed".
+	 */
+	private socketMessageQueues = new Map<WebSocket, Promise<void>>()
 	/** Acceptor tickets; persisted so a hibernation cannot turn a valid target into a 4001. */
 	private relayAllocations: Map<string, HbbrRelayAllocation> | null = null
 	private relayAllocationQueue: Promise<unknown> = Promise.resolve()
@@ -856,6 +873,33 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 	}
 
 	async webSocketMessage(socket: WebSocket, message: RelayMessage): Promise<void> {
+		// A native client writes RelayResponse/RequestRelay and the identity
+		// handshake (SignedId) back-to-back on one stream. Durable Object message
+		// events can overlap while an earlier handler awaits D1, so serialize per
+		// socket: the role must be assigned before the next frame is examined.
+		const previous = this.socketMessageQueues.get(socket) ?? Promise.resolve()
+		const next = previous.then(() => this.processRelayMessage(socket, message))
+		// Keep the queue alive on failure so a later frame still sees the ordered
+		// chain instead of racing a half-finished handshake.
+		const settled = next.catch((error) => {
+			logEvent('relay message failed unexpectedly', {
+				error: error instanceof Error ? error.message : String(error),
+			})
+			closeSocket(socket, 1011, 'relay message failed')
+		})
+		this.socketMessageQueues.set(socket, settled)
+		try {
+			await settled
+		} finally {
+			// Only the newest message owns the queue; older handlers must not
+			// delete the chain that a newer frame is still waiting on.
+			if (this.socketMessageQueues.get(socket) === settled) {
+				this.socketMessageQueues.delete(socket)
+			}
+		}
+	}
+
+	private async processRelayMessage(socket: WebSocket, message: RelayMessage): Promise<void> {
 		const binding = this.resolveSocketBinding(socket)
 		if (binding && binding.role !== 'pending' && binding.relayId) {
 			const session = this.sessions.get(binding.relayId)
@@ -923,6 +967,7 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 	): Promise<void> {
 		const binding = this.resolveSocketBinding(ws)
 		this.socketIndex.delete(ws)
+		this.socketMessageQueues.delete(ws)
 
 		if (binding && binding.role !== 'pending' && binding.relayId) {
 			const session = this.sessions.get(binding.relayId)
@@ -952,6 +997,7 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 		}
 
 		this.socketIndex.delete(ws)
+		this.socketMessageQueues.delete(ws)
 		closeSocket(ws, 1011, 'relay socket error')
 		await this.reconcileHandshakeAlarm()
 	}
@@ -2797,7 +2843,12 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 				relayServer: relayHost,
 				licenceKey: accountKey,
 				connType: req.connType,
-				secure: true,
+				// Native hbbs's `relay_request_for_peer` copies the controller's
+				// request verbatim (`..request`), `secure` included. The flag is
+				// `!signed_id_pk.is_empty()` on the controller: forcing true when
+				// the controller has no signed id makes the target wait for a
+				// PublicKey that never arrives, then close the pairing.
+				secure: req.secure,
 			}),
 		}, target.socket)
 		if (!delivered) {

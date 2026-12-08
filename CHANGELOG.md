@@ -1,5 +1,29 @@
 # 更新日志
 
+## [2026-12-08] — 中继握手竞态修复（非 P2P 中继断连）
+
+### 修复
+
+- 原生客户端在 `RequestRelay` 之后立刻于同一条流追发 `SignedId` 身份帧。HBBR 的 ticket/D1 鉴权是异步的，第二帧到达时 socket 仍是 `pending`，被当成第二个 Rendezvous 握手解析并以 `1003 unsupported relay handshake` 关闭，客户端表现为「连接被对方关闭」。改为按 socket 串行处理消息，角色落定后再转发身份帧。
+- `handleRelayRequest` 不再把 `secure` 硬编码为 `true`，改为透传控制器的原始值。原生 hbbs 的 `relay_request_for_peer` 是原样透传；强制 true 会让没有 signed id 的一端等一个永不到达的 PublicKey。
+- `readHbbsAttachment` 补读 `relayBrokerUuid`，休眠恢复后同一 punch route 不再重复 broker。
+- 修正两条测试盲点：所谓「原生 relay request 路径」实际发的是 `PunchHoleRequest`，改为真发 `RequestRelay`；rebroker 测试的 target ack 改为原生 `create_relay(initiate=false)` 的真实形态。
+
+### 验证
+
+- 新增回归：`RequestRelay` 后立刻追发身份帧不关闭，且双向帧都能转发。
+- `npm run check`：通过。
+- `npm test`：21 个测试文件 / 533 项通过。
+- `npm run test:native`：3 个测试文件 / 139 项通过。
+- 部署后 `wrangler tail`：HBBR 会话持续收发帧，无 1003、无 1006；对比修复前「两帧后立即双端 1006」，中继会话已能稳定存活。
+
+### 部署记录
+
+- 生产域名：`[已脱敏]`
+- Worker Version ID：`[已脱敏]`
+- Web client bundle：`0a98cd3044be`（未改动）
+- 线上 `/healthz`、`/`、`/client`、`/client/app.js` 均返回 200；匿名 `/api/auth/me`、`/api/online`、`/api/account/connection` 均返回 401。
+
 ## [2026-12-08] — 原生中继回退修复与网页客户端刷新
 
 对应提交：`c830e125c72a11a393e7622e30e222f612468248`
