@@ -170,6 +170,8 @@ interface PunchSocketAttachment {
 	 * marker makes the second RelayResponse a passthrough instead of re-brokering.
 	 */
 	relayBrokerUuid?: string
+	/** Random opaque id used only to correlate one connection attempt in logs. */
+	attemptId?: string
 }
 
 interface SessionSocketAttachment {
@@ -205,6 +207,8 @@ interface PunchRoute {
 	/** Account that owns the punch; empty in legacy mode. */
 	accountId: string
 	createdAt: number
+	/** Random opaque id used only to correlate one connection attempt in logs. */
+	attemptId?: string
 	/** Server-brokered uuid replacing a target-generated relay uuid. */
 	relayBrokerUuid?: string
 }
@@ -270,6 +274,12 @@ const RELAY_ALLOCATION_STORAGE_KEY = 'relay.allocations'
 
 function logEvent(message: string, fields: Record<string, string | number | boolean> = {}): void {
 	console.log(JSON.stringify({ message, ...fields }))
+}
+
+/** Non-secret suffix for correlating hbbs and hbbr events without logging raw UUIDs. */
+function relayTraceId(value: string): string {
+	const normalized = value.trim()
+	return normalized.length >= 8 ? normalized.slice(-8) : ''
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -339,6 +349,7 @@ function readHbbsAttachment(socket: WebSocket): HbbsSocketAttachment | null {
 		return {
 			kind: 'punch',
 			connectedAt: record.connectedAt,
+			attemptId: typeof record.attemptId === 'string' ? record.attemptId : undefined,
 			addrHex: record.addrHex,
 			targetId: typeof record.targetId === 'string' ? record.targetId : '',
 			targetUuid: typeof record.targetUuid === 'string' ? record.targetUuid : '',
@@ -1081,6 +1092,7 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 		req: rendezvous.RequestRelay,
 		socket: WebSocket,
 	): Promise<void> {
+		const handshakeStartedAt = Date.now()
 		const existing = this.resolveSocketBinding(socket)
 		if (existing && existing.role !== 'pending') {
 			// Already bound to a pairing; a second handshake on the same socket
@@ -1324,7 +1336,18 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 		}
 		socket.serializeAttachment(attachment)
 		this.socketIndex.set(socket, attachment)
-		logEvent('relay socket assigned', { role, relayId, accountId })
+		logEvent('relay socket assigned', {
+			traceId: relayTraceId(relayId),
+			role,
+			stageMs: Date.now() - handshakeStartedAt,
+			paired: Boolean(session.initiator && session.acceptor),
+			pairingMs: session.initiator && session.acceptor
+				? Date.now() - Math.min(
+					this.socketIndex.get(session.initiator)?.connectedAt ?? connectedAt,
+					this.socketIndex.get(session.acceptor)?.connectedAt ?? connectedAt,
+				)
+				: 0,
+		})
 
 		// The side that was already connected has buffered frames waiting for
 		// this one; hand them to the socket that just joined. `direction` names
@@ -1740,6 +1763,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 					targetUuid: meta.targetUuid ?? '',
 					accountId: meta.accountId ?? '',
 					createdAt: meta.connectedAt,
+					attemptId: meta.attemptId,
 					relayBrokerUuid: meta.relayBrokerUuid,
 				})
 				continue
@@ -2144,6 +2168,8 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 					peerId: signerId,
 					uuid: res.uuid,
 					accountId: route.accountId,
+					attemptId: route.attemptId ?? '',
+					stageMs: Date.now() - route.createdAt,
 				})
 				return
 			}
@@ -2235,6 +2261,8 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 				uuid,
 				accountId: route.accountId,
 				broker,
+				attemptId: route.attemptId ?? '',
+				stageMs: Date.now() - route.createdAt,
 			})
 		}
 
@@ -2370,6 +2398,8 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 	}
 
 	async handlePunchHoleRequest(req: rendezvous.PunchHoleRequest, socket: WebSocket): Promise<void> {
+		const attemptId = crypto.randomUUID()
+		const attemptStartedAt = Date.now()
 		const isolation = accountIsolationEnabled(this.env)
 		if (isolation) {
 			// A new punch request supersedes any route this socket held under a
@@ -2585,6 +2615,8 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 				accountId,
 				onlineSession,
 				relayHost,
+				attemptId,
+				attemptStartedAt,
 			)
 			return
 		}
@@ -2606,6 +2638,8 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 				accountId,
 				onlineSession,
 				relayHost,
+				attemptId,
+				attemptStartedAt,
 			)
 			return
 		}
@@ -2659,7 +2693,9 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		// `requesterColo` / `targetColo` 是判断「绕路」的关键：两端都落在
 		// HKG 却要跨到别的区域中继，延迟就白送了。
 		logEvent('relay allocated', {
-			relayId: uuid,
+			traceId: relayTraceId(uuid),
+			attemptId,
+			stageMs: Date.now() - attemptStartedAt,
 			locationHint,
 			requesterColo: requester?.colo ?? '',
 			targetColo: onlineSession.colo,
@@ -2711,6 +2747,12 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 				},
 			}),
 		}, socket)
+		logEvent('relay response sent', {
+			traceId: relayTraceId(uuid),
+			attemptId,
+			stageMs: Date.now() - attemptStartedAt,
+			targetRequestSent,
+		})
 	}
 
 	/**
@@ -2779,6 +2821,8 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			refuse('target not online')
 			return
 		}
+		const attemptStartedAt = Date.now()
+		const traceId = relayTraceId(uuid)
 		if (isolation) {
 			if (target.accountId && target.accountId !== accountId) {
 				refuse('target not online')
@@ -2866,9 +2910,8 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			}),
 		}, socket)
 		logEvent('native relay request brokered', {
-			targetId,
-			uuid,
-			accountId,
+			traceId,
+			stageMs: Date.now() - attemptStartedAt,
 			requesterColo: this.getSessionForSocket(socket)?.colo ?? '',
 			targetColo: target.colo,
 		})
@@ -2893,6 +2936,8 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		accountId: string,
 		target: HbbsSession,
 		relayHost: string,
+		attemptId: string,
+		attemptStartedAt: number,
 	): Promise<void> {
 		if (this.punchRoutes.size >= MAX_PUNCH_ROUTES) {
 			this.sendPunchFailure(
@@ -2915,6 +2960,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			targetUuid,
 			accountId,
 			createdAt: now,
+			attemptId,
 		})
 		socket.serializeAttachment({
 			kind: 'punch',
@@ -2924,6 +2970,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			targetUuid,
 			accountId,
 			authenticatedUserId,
+			attemptId,
 		} satisfies PunchSocketAttachment)
 
 		// The socket was 'pending' when it upgraded; reschedule from the
@@ -2947,7 +2994,8 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		}, target.socket)
 
 		logEvent('webrtc punch forwarded', {
-			targetId,
+			attemptId,
+			elapsedMs: Date.now() - attemptStartedAt,
 			offerBytes: req.webrtcSdpOffer.length,
 			delivered,
 			requesterColo: this.getSessionForSocket(socket)?.colo ?? '',
@@ -2986,6 +3034,8 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		accountId: string,
 		target: HbbsSession,
 		relayHost: string,
+		attemptId: string,
+		attemptStartedAt: number,
 	): Promise<void> {
 		if (this.punchRoutes.size >= MAX_PUNCH_ROUTES) {
 			this.sendPunchFailure(
@@ -3008,6 +3058,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			targetUuid,
 			accountId,
 			createdAt: now,
+			attemptId,
 		})
 		socket.serializeAttachment({
 			kind: 'punch',
@@ -3017,6 +3068,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			targetUuid,
 			accountId,
 			authenticatedUserId,
+			attemptId,
 		} satisfies PunchSocketAttachment)
 
 		// The socket was 'pending' when it upgraded; reschedule from the
@@ -3039,7 +3091,8 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		}, target.socket)
 
 		logEvent('ipv6 punch forwarded', {
-			targetId,
+			attemptId,
+			elapsedMs: Date.now() - attemptStartedAt,
 			addrV6Bytes: req.socketAddrV6.length,
 			delivered,
 			requesterColo: this.getSessionForSocket(socket)?.colo ?? '',

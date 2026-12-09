@@ -1,5 +1,29 @@
 # 更新日志
 
+## [2026-12-09] — 建连链路关联日志 / P2P 现场核验
+
+### 新增
+
+- hbbs punch route 与 punch socket attachment 增加随机 `attemptId`，跨 Durable Object 休眠保留。
+- 中转侧用 relay UUID 尾 8 位生成 `traceId`，关联 hbbs `relay allocated` / `relay response sent` 与 hbbr `relay socket assigned`，并记录 `stageMs`、`paired`、`pairingMs`。
+- `webrtc punch forwarded` / `ipv6 punch forwarded` / `webrtc answer relayed` / `native relay request brokered` 等事件带上 `attemptId` 或 `traceId` 与阶段耗时；脱敏掉原始 target/UUID/account 字段，只留可关联的非敏感后缀。
+
+### 核验结论
+
+- 「默认走中转」不是 Worker 代码强制：WebRTC offer→answer→ICE 的直连逻辑一直在，网关测试覆盖完整；原生端 `enable-webrtc` 属 LocalConfig（自建域名默认 N），服务端无法下发覆盖。
+- 现场 tail 抓到一次真实连接：`webrtc answer relayed`（answerBytes=673，stageMs=2616）+ 双向 ICE candidate（host / srflx），确认该次走 WebRTC 直连，用户体感连接明显变快。
+- 同链路出现的 `unknown relay uuid` / `acceptor has no relay ticket` 是 native 端并发准备的 relay 备胎被拒，WebRTC 胜出后不影响结果。
+
+### 验证
+
+- `npm run check`、`npm test`（533 项）、`npm run test:native`（139 项）、`git diff --check` 全绿。
+
+### 部署记录
+
+- 生产域名：`[已脱敏]`
+- Worker Version ID：`[已脱敏]`
+- 线上 `/healthz`、`/`、`/client`、`/client/app.js` 均返回 200；匿名 `/api/auth/me` 返回 401。
+
 ## [2026-12-08] — 中继握手竞态修复（非 P2P 中继断连）
 
 ### 修复

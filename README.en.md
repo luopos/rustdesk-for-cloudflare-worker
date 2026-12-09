@@ -121,6 +121,7 @@ Not required at runtime, but these are what made the above measurable:
 ## Limits
 
 - **Relay is still the default path.** WebRTC needs `enable-webrtc` enabled on the controlled side (default `N` on self-hosted domains) and a NAT type that allows it
+- **P2P is a race, not a guarantee.** The native client races WebRTC (ICE + DTLS) against relay with a short preference window (`relay-fallback-delay`, 2.5 s by default). Cross-border paths, overseas STUN, or tricky NAT often push ICE past that window, so relay wins — a fallback on the first connection is expected, not a fault. The window is LocalConfig and cannot be pushed from the server; the browser client uses a 25 s direct timeout and is least affected
 - No UDP/TCP hole punching. RustDesk's native punch paths are gated off whenever `allow-websocket` is on, and a Worker has no UDP API — see `scripts/check-punch-viability.mjs` for the full reasoning
 - Free quota: plenty for light/medium daily use; heavy full-day video streaming ≈ 10 h/day
 - Extra latency vs. native hbbr: typically +50–150 ms on the relay path
@@ -192,6 +193,8 @@ In isolation mode, device ownership is written only after password login or a va
 
 For WebRTC, additionally enable `enable-webrtc` on the controlled side (prefer the UI toggle). It is a LocalConfig written by the UI process — on Windows it lives under `[options]` in `%APPDATA%\RustDesk\config\RustDesk_local.toml` (`enable-webrtc = 'Y'`), **not** `RustDesk2.toml`. It defaults to `N` on non-`rustdesk.com` domains.
 
+The same `[options]` section accepts `relay-fallback-delay = '10'` (seconds, default `2.5`) — the preference window the native client gives WebRTC while racing it against relay. A larger window gives ICE + DTLS more time to win on cross-border/overseas-STUN paths, at the cost of a few extra seconds when it does fall back. **This is LocalConfig and cannot be delivered by the server**; desktop clients can edit the local file, the mobile app has no such setting. For a longer direct window on mobile, use the browser client at `/client` (25 s direct timeout, compiled into the bundle).
+
 The controlled side shows **"Ready"** when registered. Logs: `npm run tail`.
 
 ---
@@ -232,6 +235,7 @@ Tuning knobs are listed in [docs/DEPLOYMENT.md §11](docs/DEPLOYMENT.md#11-环�
 | Online but disconnects on connect | Isolation mode: do both sides use the same account's personal Key, and is that account bound to this device? Cross-account attempts yield `license mismatch` / `relay authentication failed`. Compatibility mode: both sides' Key must match `config.json`'s `key`. Check `npm run tail` |
 | Web client says the browser is unsupported | The page has no WebRTC/WebCodecs — use Chrome/Edge 111+, or exit the in-app WebView (WeChat/QQ) |
 | Always on relay, never P2P | `enable-webrtc` is still `N`, or both sides are behind symmetric NAT. The UI path label tells you which |
+| Sometimes P2P, sometimes relay — the same pair is fast one time and slow the next | Native-client preference-window race, not a fault: WebRTC and relay are dialed together and WebRTC only gets ~2.5 s (`relay-fallback-delay`) to win. Cross-border paths / overseas STUN / complex NAT push ICE past it, so relay wins. On desktop add `relay-fallback-delay = '10'` under `[options]` in `%APPDATA%\RustDesk\config\RustDesk_local.toml`; the mobile app has no such setting — use the `/client` browser client (25 s window). To tell which path a session took, check `npm run tail`: `webrtc answer relayed` means WebRTC negotiation succeeded; a following `relay allocated` means it fell back |
 | Cannot connect from Mainland China | Bind your own domain (`workers.dev` is blocked); keep `locationHint: "apac"` and benchmark your ISP path |
 | Everything suddenly fails | Free quota exhausted; resets daily at 00:00 UTC |
 

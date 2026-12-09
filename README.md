@@ -121,6 +121,7 @@ RustDesk 客户端内置 "Use WebSocket" 模式，本项目在 Cloudflare Worker
 ## 限制
 
 - **默认仍然走中继。** WebRTC 需要被控端打开 `enable-webrtc`（自建域名下默认 `N`），且 NAT 类型允许
+- **P2P 不是"连上就锁定"，而是一次竞速，可能回落到中继。** 原生客户端把 WebRTC（ICE 收集 + DTLS 握手）和中继放在同一场比赛里，只留一个优先窗口给 WebRTC，默认是 **2.5 秒**（`relay-fallback-delay`，单位秒）。跨境链路、STUN 服务器在境外、NAT 复杂时，ICE 往往来不及在窗口内完成，中继先握手成功就赢了——这是**客户端本地行为，服务端改不了**。窗口内 WebRTC 成功的那次会直连，超时的那次就走中继，所以同一对设备可能"时快时慢"
 - 不做 UDP/TCP 打洞。只要 `allow-websocket` 开着，RustDesk 原生打洞分支就被关掉，而 Worker 也没有 UDP API —— 完整论证见 `scripts/check-punch-viability.mjs`
 - 免费额度：日常轻中度使用足够；全天高帧率视频流约够 10 小时/天
 - 延迟比原生 hbbr 略高：中继路径通常 +50~150ms
@@ -192,6 +193,8 @@ RustDesk → 设置 → 网络 → 解锁高级网络设置：
 
 想走 WebRTC，还要在被控端打开 `enable-webrtc`（优先用设置界面的开关）。它属于 UI 进程维护的 LocalConfig，Windows 下写在 `%APPDATA%\RustDesk\config\RustDesk_local.toml` 的 `[options]` 段（`enable-webrtc = 'Y'`），**不在** `RustDesk2.toml`。非 `rustdesk.com` 域名下它默认是 `N`。
 
+同一个 `[options]` 段还支持 `relay-fallback-delay = '10'`（单位秒，默认 `2.5`）——这是原生客户端在 WebRTC 与中继之间竞速时留给 WebRTC 的优先窗口。跨境、STUN 在境外或 NAT 复杂时，把窗口调大能给 ICE + DTLS 更多时间，提高 P2P 胜率，代价是回落那次要多等几秒。**这是 LocalConfig，服务端下发不了**；PC 端能改本地文件，手机 App 没有对应 UI/配置项，改不了。想用长窗口直连，可在手机上改用本项目的浏览器客户端 `/client`（直连超时写死在客户端包里，为 25 秒）。
+
 被控端显示 **"就绪"** 即注册成功。服务端日志：`npm run tail`。
 
 ---
@@ -232,6 +235,7 @@ RustDesk → 设置 → 网络 → 解锁高级网络设置：
 | 能上线但一连就断 | 隔离模式：两端是否都用同一账号的个人 Key、该账号是否已绑定本机？跨账号会得到 `license mismatch` / `relay authentication failed`。兼容模式：两端 Key 必须与 `config.json` 的 `key` 一致。看 `npm run tail` |
 | 网页说浏览器不支持 | 页面没有 WebRTC/WebCodecs —— 换 Chrome/Edge 111+，或跳出微信/QQ 内置 WebView |
 | 一直走中继，从不 P2P | `enable-webrtc` 还是 `N`，或两端都是对称 NAT。界面上的路径标签会告诉你是哪种 |
+| 有时 P2P、有时回落中继，同一对设备时快时慢 | 这是原生客户端的**竞速窗口**行为，不是故障：WebRTC 与中继同时握手，只给 WebRTC 约 2.5 秒优先窗口（`relay-fallback-delay`）。跨境/境外 STUN/NAT 复杂时 ICE 来不及，中继先连上就回落。PC 端在 `%APPDATA%\RustDesk\config\RustDesk_local.toml` 的 `[options]` 段加 `relay-fallback-delay = '10'` 调大窗口；手机 App 无此配置项，可改用 `/client` 浏览器客户端（25 秒窗口）。详见上文「部署/客户端配置」。要确定某次到底走没走 WebRTC，看 `npm run tail`：`webrtc answer relayed` 表示 WebRTC 协商成功，随后紧跟 `relay allocated` 才是回落 |
 | 局域网两台设备互联很慢、一直「正在连接」 | Workers 没有 UDP、也拿不到客户端真实源端口，**原生 TCP/UDP 打洞在这里做不到**；局域网唯一 P2P 路径是 WebRTC（两端开 `enable-webrtc`，ICE 会自己发现 `192.168.x.x`）。优先在 `RustDesk_local.toml` 里关掉 wss 下无效的 `enable-udp-punch`/`enable-tcp-punch`/`enable-ipv6-punch`（设 N），保留 `enable-webrtc='Y'`；服务端 `PUNCH_SIGNAL_TIMEOUT_MS` 只回收僵死的 signalling 路由，不会提前触发客户端回退。要真正的 LAN 千兆直连只能在局域网内部署原生 hbbs/hbbr，详见 [docs/DEPLOYMENT.md §10](docs/DEPLOYMENT.md) |
 | 中国大陆连不上 | 必须绑自己的域名（`workers.dev` 被屏蔽）；保持 `locationHint: "apac"` 并实测 ISP 线路 |
 | 突然全部连不上 | 免费额度用尽，每天 UTC 0 点（北京 8 点）恢复 |
