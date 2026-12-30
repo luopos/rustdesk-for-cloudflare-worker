@@ -32,7 +32,8 @@ function decodedMisc(value: message.Message): message.Misc['union'] {
 
 const controlShortcuts: Array<[string, message.ControlKey, message.ControlKey[]]> = [
 	['alt-tab', message.ControlKey.Tab, [message.ControlKey.Alt]],
-	['ctrl-alt-del', message.ControlKey.CtrlAltDel, []],
+	// 非 Windows 对端：按官方行为退化为 Legacy 的 Alt+Ctrl+Delete。
+	['ctrl-alt-del', message.ControlKey.Delete, [message.ControlKey.Alt, message.ControlKey.Control]],
 	['ctrl-shift-esc', message.ControlKey.Escape, [message.ControlKey.Control, message.ControlKey.Shift]],
 	['win', message.ControlKey.Meta, []],
 	['alt-f4', message.ControlKey.F4, [message.ControlKey.Alt]],
@@ -55,9 +56,10 @@ describe('快捷键纯协议', () => {
 		expect(SHORTCUTS.map(({ id }) => id).sort()).toEqual(ids.sort())
 		expect(new Set(SHORTCUTS.map(({ id }) => id)).size).toBe(SHORTCUTS.length)
 		for (const shortcut of SHORTCUTS) expect(shortcut.label.trim()).not.toBe('')
-		for (const id of ['win', 'win-d', 'win-e', 'win-r', 'ctrl-shift-esc', 'ctrl-alt-del']) {
+		for (const id of ['win', 'win-d', 'win-e', 'win-r', 'ctrl-shift-esc']) {
 			expect(SHORTCUTS.find((entry) => entry.id === id)?.windowsOnly).toBe(true)
 		}
+		expect(SHORTCUTS.find((entry) => entry.id === 'ctrl-alt-del')?.windowsOnly).toBeUndefined()
 		expect(SHORTCUTS.filter(({ sas }) => sas).map(({ id }) => id)).toEqual(['ctrl-alt-del'])
 	})
 
@@ -99,13 +101,27 @@ describe('快捷键纯协议', () => {
 	})
 
 	it('Ctrl+Alt+Del 只发送专用 SAS 键而不是 Ctrl/Alt/Delete 组合', () => {
-		const events = shortcutEvents('ctrl-alt-del').map(decodedKey)
+		const events = shortcutEvents('ctrl-alt-del', 'Windows').map(decodedKey)
 		expect(events).toHaveLength(1)
 		expect(events[0].union).toEqual({ oneofKind: 'controlKey', controlKey: message.ControlKey.CtrlAltDel })
 		expect(events[0].modifiers).toEqual([])
 		expect(Array.from(message.Message.toBinary(keyMessage(events[0])))).toEqual([
 			0x7a, 0x06, 0x08, 0x01, 0x10, 0x01, 0x18, 0x64,
 		])
+	})
+
+	it('Ctrl+Alt+Del 在非 Windows 对端退化为 Legacy 的 Alt+Ctrl+Delete', () => {
+		for (const platform of ['Linux', 'Mac OS', '']) {
+			const events = shortcutEvents('ctrl-alt-del', platform).map(decodedKey)
+			expect(events).toHaveLength(3)
+			expect(events[0].union).toEqual({ oneofKind: 'controlKey', controlKey: message.ControlKey.Delete })
+			expect(events[0].modifiers).toEqual([message.ControlKey.Alt, message.ControlKey.Control])
+			expect(events[0]).toMatchObject({ mode: message.KeyboardMode.Legacy, down: true, press: true })
+			expect(events[1].union).toEqual({ oneofKind: 'controlKey', controlKey: message.ControlKey.Control })
+			expect(events[1]).toMatchObject({ down: false, press: false, modifiers: [message.ControlKey.Alt] })
+			expect(events[2].union).toEqual({ oneofKind: 'controlKey', controlKey: message.ControlKey.Alt })
+			expect(events[2]).toMatchObject({ down: false, press: false, modifiers: [] })
+		}
 	})
 
 	it('固定 wire bytes 锁定 Message.keyEvent=15、press=2、chr=4、modifiers=8', () => {
@@ -151,6 +167,8 @@ describe('快捷键可用性', () => {
 		expect(shortcutUnavailableReason('ctrl-shift-esc', linux)).toContain('仅适用于 Windows')
 		expect(shortcutUnavailableReason('alt-tab', linux)).toBeNull()
 		expect(shortcutUnavailableReason('ctrl-c', linux)).toBeNull()
+		// Ctrl+Alt+Del 不再是 Windows 专属：Linux 对端未启用 SAS 也照样可用。
+		expect(shortcutUnavailableReason('ctrl-alt-del', linux)).toBeNull()
 		expect(shortcutUnavailableReason('win', message.PeerInfo.create())).toContain('未上报平台')
 	})
 

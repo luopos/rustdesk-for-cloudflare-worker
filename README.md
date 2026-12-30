@@ -234,8 +234,9 @@ RustDesk → 设置 → 网络 → 解锁高级网络设置：
 | 客户端一直不"就绪" | API Server 必须以 `https://` 开头；确认客户端日志显示 `wss://` |
 | 能上线但一连就断 | 隔离模式：两端是否都用同一账号的个人 Key、该账号是否已绑定本机？跨账号会得到 `license mismatch` / `relay authentication failed`。兼容模式：两端 Key 必须与 `config.json` 的 `key` 一致。看 `npm run tail` |
 | 网页说浏览器不支持 | 页面没有 WebRTC/WebCodecs —— 换 Chrome/Edge 111+，或跳出微信/QQ 内置 WebView |
-| 一直走中继，从不 P2P | `enable-webrtc` 还是 `N`，或两端都是对称 NAT。界面上的路径标签会告诉你是哪种 |
-| 有时 P2P、有时回落中继，同一对设备时快时慢 | 这是原生客户端的**竞速窗口**行为，不是故障：WebRTC 与中继同时握手，只给 WebRTC 约 2.5 秒优先窗口（`relay-fallback-delay`）。跨境/境外 STUN/NAT 复杂时 ICE 来不及，中继先连上就回落。PC 端在 `%APPDATA%\RustDesk\config\RustDesk_local.toml` 的 `[options]` 段加 `relay-fallback-delay = '10'` 调大窗口；手机 App 无此配置项，可改用 `/client` 浏览器客户端（25 秒窗口）。详见上文「部署/客户端配置」。要确定某次到底走没走 WebRTC，看 `npm run tail`：`webrtc answer relayed` 表示 WebRTC 协商成功，随后紧跟 `relay allocated` 才是回落 |
+| 地址簿里的设备删除后，刷新又出现 | 检查登录同一账号的各台原生客户端。开启「与最近会话同步」时，客户端可能把仍在最近会话里的设备重新加入地址簿并上传。先在各端关闭该选项，再按设备 ID 删除并刷新验证。Windows 如需手动设置，请先退出客户端，在 `%APPDATA%\RustDesk\config\RustDesk_local.toml` 的 `[options]` 下设置 `sync-ab-with-recent-sessions = 'N'`，然后重新打开。关闭后仍可手动添加和跨端同步地址簿，无需清空历史记录。 |
+| 一直走中继，从不 P2P | 检查两端是否启用 `enable-webrtc`，以及 VPN、防火墙或访客网络隔离是否影响 UDP 互通。 |
+| 有时 P2P、有时回落中继，同一对设备时快时慢 | ICE 连通性、建连重试和客户端竞速都可能影响结果。`relay-fallback-delay` 控制 WebRTC 的优先窗口，不限制从点击到出画面的总耗时。桌面与手机端的设置差异见上文「客户端配置」。用 `npm run tail` 按 `attemptId` 对照 `webrtc answer relayed` 和 `ice candidate forwarded`，这些事件只说明 Worker 已转发信令。同一时段的中继配对也可能属于另一条连接。请用客户端的路径标签或连接日志确认最终走的是 P2P 还是中继。 |
 | 局域网两台设备互联很慢、一直「正在连接」 | Workers 没有 UDP、也拿不到客户端真实源端口，**原生 TCP/UDP 打洞在这里做不到**；局域网唯一 P2P 路径是 WebRTC（两端开 `enable-webrtc`，ICE 会自己发现 `192.168.x.x`）。优先在 `RustDesk_local.toml` 里关掉 wss 下无效的 `enable-udp-punch`/`enable-tcp-punch`/`enable-ipv6-punch`（设 N），保留 `enable-webrtc='Y'`；服务端 `PUNCH_SIGNAL_TIMEOUT_MS` 只回收僵死的 signalling 路由，不会提前触发客户端回退。要真正的 LAN 千兆直连只能在局域网内部署原生 hbbs/hbbr，详见 [docs/DEPLOYMENT.md §10](docs/DEPLOYMENT.md) |
 | 中国大陆连不上 | 必须绑自己的域名（`workers.dev` 被屏蔽）；保持 `locationHint: "apac"` 并实测 ISP 线路 |
 | 突然全部连不上 | 免费额度用尽，每天 UTC 0 点（北京 8 点）恢复 |

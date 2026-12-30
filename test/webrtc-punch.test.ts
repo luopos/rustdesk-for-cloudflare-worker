@@ -1,6 +1,6 @@
 import { env } from 'cloudflare:workers'
 import { reset, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as rendezvous from '../src/rendezvous'
 
 const RELAY_KEY = 'test-relay-key'
@@ -162,6 +162,7 @@ async function startWebrtcPunch(): Promise<{
 }
 
 afterEach(async () => {
+	vi.restoreAllMocks()
 	await reset()
 })
 
@@ -224,6 +225,7 @@ describe('WebRTC hole punch signalling', () => {
 
 	it('被控端的 RelayResponse 带着 answer 转成 PunchHoleResponse 回控制器', async () => {
 		const { controller, target, routeAddr } = await startWebrtcPunch()
+		const log = vi.spyOn(console, 'log').mockImplementation(() => {})
 
 		const uuid = '11111111-2222-3333-4444-555555555555'
 		send(target, {
@@ -251,6 +253,11 @@ describe('WebRTC hole punch signalling', () => {
 		expect(reply.punchHoleResponse.socketAddr.length).toBeGreaterThan(0)
 		expect(decodeMangledAddr(reply.punchHoleResponse.socketAddr).port).toBeGreaterThan(0)
 		expect(reply.punchHoleResponse.relayServer).toBe('relay.example.test')
+		const answerEvent = log.mock.calls
+			.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>)
+			.find((event) => event.message === 'webrtc answer relayed')
+		expect(answerEvent).toMatchObject({ delivered: true, answerBytes: 17 })
+		expect(JSON.stringify(answerEvent)).not.toContain(uuid)
 		// pk 是服务端签名（signature || IdPk），WebRTC 上的加密握手靠它验身份。
 		expect(reply.punchHoleResponse.pk.length).toBeGreaterThan(64)
 	})
@@ -309,13 +316,14 @@ describe('WebRTC hole punch signalling', () => {
 
 	it('控制器发的 ICE candidate 按 id 路由到被控端', async () => {
 		const { controller, target } = await startWebrtcPunch()
+		const log = vi.spyOn(console, 'log').mockImplementation(() => {})
 
 		send(controller, {
 			oneofKind: 'iceCandidate',
 			iceCandidate: rendezvous.IceCandidate.create({
 				id: 'device-a',
 				sessionKey: 'AA:BB:CC',
-				candidate: 'candidate:1 1 udp 2130706431 192.168.1.5 50000 typ host',
+				candidate: 'candidate:1 1 udp 2130706431 192.0.2.5 50000 typ host',
 			}),
 		})
 
@@ -323,12 +331,23 @@ describe('WebRTC hole punch signalling', () => {
 		expect(forwarded.oneofKind).toBe('iceCandidate')
 		if (forwarded.oneofKind === 'iceCandidate') {
 			expect(forwarded.iceCandidate.sessionKey).toBe('AA:BB:CC')
-			expect(forwarded.iceCandidate.candidate).toContain('192.168.1.5')
+			expect(forwarded.iceCandidate.candidate).toContain('192.0.2.5')
 		}
+		const entry = log.mock.calls
+			.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>)
+			.find((event) => event.message === 'ice candidate forwarded')
+		expect(entry).toMatchObject({
+			direction: 'controller-to-target',
+			delivered: true,
+			candidateType: 'host',
+			candidateProtocol: 'udp',
+		})
+		expect(JSON.stringify(entry)).not.toContain('192.0.2.5')
 	})
 
 	it('被控端发的 ICE candidate 按 socket_addr 路由回控制器', async () => {
 		const { controller, target, routeAddr } = await startWebrtcPunch()
+		const log = vi.spyOn(console, 'log').mockImplementation(() => {})
 
 		send(target, {
 			oneofKind: 'iceCandidate',
@@ -346,6 +365,17 @@ describe('WebRTC hole punch signalling', () => {
 			expect(forwarded.iceCandidate.sessionKey).toBe('AA:BB:CC')
 			expect(forwarded.iceCandidate.candidate).toContain('203.0.113.9')
 		}
+		const entry = log.mock.calls
+			.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>)
+			.find((event) => event.message === 'ice candidate forwarded')
+		expect(entry).toMatchObject({
+			direction: 'target-to-controller',
+			delivered: true,
+			candidateType: 'srflx',
+			candidateProtocol: 'udp',
+		})
+		expect(JSON.stringify(entry)).not.toContain('203.0.113.9')
+		log.mockRestore()
 	})
 
 	it('未知路由的 answer 不会被误转发', async () => {

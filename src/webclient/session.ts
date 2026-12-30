@@ -886,14 +886,34 @@ export class WebSession {
 	}
 
 	private handlePeerInfo(info: message.PeerInfo): void {
-		this.peerInfo = message.PeerInfo.clone(info)
+		const previous = this.peerInfo
+		// 只有 displays 的显示服务更新不能覆盖登录时的完整 PeerInfo。带
+		// platform/hostname/username 的完整 PeerInfo 仍以新消息为准。
+		const fullUpdate = Boolean(info.platform || info.hostname || info.username)
+		if (!previous || fullUpdate) {
+			this.peerInfo = message.PeerInfo.clone(info)
+		} else {
+			const merged = message.PeerInfo.clone(previous)
+			if (info.displays.length) {
+				merged.displays = info.displays.map(display => message.DisplayInfo.clone(display))
+				// current_display 由 switchDisplay 维护，显示更新不覆盖用户当前选中的屏幕。
+				if (!merged.displays[merged.currentDisplay]) merged.currentDisplay = 0
+			}
+			if (info.resolutions?.resolutions.length) merged.resolutions = message.SupportedResolutions.clone(info.resolutions)
+			if (info.platformAdditions) merged.platformAdditions = info.platformAdditions
+			if (info.version) merged.version = info.version
+			if (info.features) merged.features = message.Features.clone(info.features)
+			if (info.encoding) merged.encoding = message.SupportedEncoding.clone(info.encoding)
+			if (info.windowsSessions) merged.windowsSessions = message.WindowsSessions.clone(info.windowsSessions)
+			this.peerInfo = merged
+		}
 		this.authenticated = true
-		const current = info.displays[info.currentDisplay] ?? info.displays[0]
+		const current = this.peerInfo.displays[this.peerInfo.currentDisplay] ?? this.peerInfo.displays[0]
 		if (current) {
 			this.peerWidth = current.width
 			this.peerHeight = current.height
 		}
-		this.events.onPeerInfo(info)
+		this.events.onPeerInfo(message.PeerInfo.clone(this.peerInfo))
 	}
 
 	// --- 6. 发送 -----------------------------------------------------------
@@ -950,7 +970,7 @@ export class WebSession {
 		if (!this.keyboardAllowed) throw new Error('被控端未允许键盘控制')
 		const reason = shortcutUnavailableReason(id, info)
 		if (reason) throw new Error(reason)
-		for (const event of shortcutEvents(id)) this.key(event)
+		for (const event of shortcutEvents(id, info.platform)) this.key(event)
 	}
 
 	changeResolution(width: number, height: number): void {

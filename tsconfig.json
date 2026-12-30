@@ -42,5 +42,5 @@
 	},
 	// 浏览器侧代码要 DOM 类型，和 Workers 的全局声明冲突，单独用
 	// tsconfig.webclient.json 校验（见 npm run check）。
-	"exclude": ["src/webclient/**", "scripts/**", "node_modules", "test/webclient-session.test.ts", "test/webclient-webrtc.test.ts", "test/webclient-video.test.ts", "test/webclient-controls.test.ts", "test/webclient-page.test.ts", "test/webclient-password.test.ts", "test/webclient-protocol.test.ts"]
+	"exclude": ["src/webclient/**", "scripts/**", "node_modules", "test/webclient-session.test.ts", "test/webclient-webrtc.test.ts", "test/webclient-video.test.ts", "test/webclient-controls.test.ts", "test/webclient-page.test.ts", "test/webclient-password.test.ts", "test/webclient-protocol.test.ts", "test/webclient-server-key.test.ts"]
 }

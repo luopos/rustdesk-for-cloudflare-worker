@@ -14,6 +14,7 @@ import { WebSession, MouseButton, MouseKind } from './session'
 import { CursorPainter, VideoRenderer, webCodecsSupported } from './video'
 import { SHORTCUTS, resolutionChoices, shortcutUnavailableReason } from './controls'
 import { TouchMouse } from './touch-mouse'
+import { NO_SERVER_KEY, resolveServerKey } from './server-key'
 
 /**
  * 粗粒度浏览器名，只为了让人从截图上就能判断「是不是该换个浏览器」。
@@ -367,15 +368,6 @@ function modifiersOf(event: KeyboardEvent | MouseEvent): message.ControlKey[] {
 
 const STORAGE_KEY = 'rd-webclient-server-key'
 const POLL_INTERVAL_MS = 20_000
-
-/**
- * 一条 Key 都拿不到时的唯一出口。
- *
- * 正常情况下总有一条路能拿到 Key（`?key=` / 账号配置 / 页面 meta / 缓存），
- * 走到这里基本是「没从控制台的网页连接入口进来」，所以让用户回到正确入口，
- * 而不是去控制台里瞎找某个配置项。
- */
-const NO_SERVER_KEY = '无法确定服务器 Key，请从控制台「网页连接」入口进入'
 
 /**
  * 密码被拒时的横幅。
@@ -800,30 +792,39 @@ class App {
 			notes.push(`加载设备列表失败：${describe(peers.reason)}`)
 		}
 
-		this.serverKey = this.resolveServerKey()
 		// 隔离模式：页面可能是登录前打开的，meta 里没有 Key。登录后必须重新取一次
 		// 当前账号的公钥，否则会拿空 Key 去连接、或者沿用上一个账号的残留。
+		let accountKey = ''
 		if (this.accountIsolation()) {
 			try {
 				const connection = await api<{ publicKey?: string }>('/api/account/connection')
-				const fresh = connection.publicKey?.trim() ?? ''
-				if (fresh) {
-					this.serverKey = fresh
-				}
+				accountKey = connection.publicKey ?? ''
 			} catch (error) {
 				notes.push(`加载账号 Key 失败：${describe(error)}`)
 			}
 		}
-		if (this.serverKey && !this.accountIsolation()) {
+
+		const resolution = resolveServerKey({
+			accountIsolation: this.accountIsolation(),
+			preset: this.params.get('key'),
+			savedKey: this.servers[0]?.publicKey,
+			metaKey: document
+				.querySelector('meta[name="rd-server-key"]')
+				?.getAttribute('content'),
+			cachedKey: this.cachedServerKey(),
+			accountKey,
+		})
+		this.serverKey = resolution.key
+		if (resolution.cache) {
 			try {
 				// 账号里的配置被删了也还能连上一次，属于兜底而不是主路径。
 				localStorage.setItem(STORAGE_KEY, this.serverKey)
 			} catch {
 				// 无痕模式里 localStorage 可能直接抛，兜底失败不影响本次连接。
 			}
-		} else {
-			// 页面 meta 也救不了才会走到这里，说明进来时就没带 Key。
-			notes.push(NO_SERVER_KEY)
+		}
+		if (resolution.notice) {
+			notes.push(resolution.notice)
 		}
 		this.setBanner(notes.join('\n'))
 
@@ -839,13 +840,8 @@ class App {
 	}
 
 	/**
-	 * Key 的四个来源，从新到旧：
-	 *
-	 * 1. `?key=`——控制台「网页连接」现拼的，刚换过 Key 时最准。
-	 * 2. 账号里的第一个服务器配置。
-	 * 3. 页面 meta——服务端从签名私钥派生后注入。账号里一条服务器配置都没有
-	 *    时靠它，所以新账号也能连。
-	 * 4. localStorage——上次连成功的那个，只在前面全空时兜底。
+	 * 账号隔离模式开关。开时 Key 只认服务端按当前登录账号下发的值，
+	 * 不能拿 URL、地址簿或 localStorage 里的旧 Key 覆盖。
 	 */
 	private accountIsolation(): boolean {
 		return document
@@ -853,26 +849,16 @@ class App {
 			?.getAttribute('content') === '1'
 	}
 
-	private resolveServerKey(): string {
-		if (this.accountIsolation()) {
-			return document.querySelector('meta[name="rd-server-key"]')?.getAttribute('content')?.trim() ?? ''
+	/**
+	 * 兼容模式的最后兜底：上次成功用过的 Key。读取本身也可能失败（隐私模式），
+	 * 读不到就按没有处理，不能把整页 bootstrap 打断。
+	 */
+	private cachedServerKey(): string {
+		try {
+			return localStorage.getItem(STORAGE_KEY) ?? ''
+		} catch {
+			return ''
 		}
-		const preset = this.params.get('key')?.trim()
-		if (preset) {
-			return preset
-		}
-		const saved = this.servers[0]?.publicKey?.trim()
-		if (saved) {
-			return saved
-		}
-		const injected = document
-			.querySelector('meta[name="rd-server-key"]')
-			?.getAttribute('content')
-			?.trim()
-		if (injected) {
-			return injected
-		}
-		return (localStorage.getItem(STORAGE_KEY) ?? '').trim()
 	}
 
 	private async followDeepLink(): Promise<void> {

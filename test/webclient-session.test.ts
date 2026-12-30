@@ -202,6 +202,8 @@ interface ServerOptions {
 	loginError?: string
 	holdLogin?: boolean
 	barePeerInfo?: boolean
+	/** 覆盖登录结果里的 PeerInfo；不传则沿用固定 fixture。 */
+	peer?: message.PeerInfo
 	directFingerprint?: string
 }
 function installServer(config: ServerOptions = {}) {
@@ -210,12 +212,13 @@ function installServer(config: ServerOptions = {}) {
 	const clientMessages: { channel: 'rtc' | 'relay'; payload: message.Message; raw: Uint8Array }[] = []
 	const pendingLogin: (() => void)[] = []
 	const relaySequences = new Map<MockWebSocket, number>()
+	const loginPeer = config.peer ?? peerInfo
 	const loginResult = () => message.Message.create({ union: config.loginError ? {
 		oneofKind: 'loginResponse', loginResponse: message.LoginResponse.create({
 			union: { oneofKind: 'error', error: config.loginError },
 		}),
-	} : config.barePeerInfo ? { oneofKind: 'peerInfo', peerInfo } : {
-		oneofKind: 'loginResponse', loginResponse: message.LoginResponse.create({ union: { oneofKind: 'peerInfo', peerInfo } }),
+	} : config.barePeerInfo ? { oneofKind: 'peerInfo', peerInfo: loginPeer } : {
+		oneofKind: 'loginResponse', loginResponse: message.LoginResponse.create({ union: { oneofKind: 'peerInfo', peerInfo: loginPeer } }),
 	} })
 	function respondToClient(channel: 'rtc' | 'relay', raw: Uint8Array, receive: (plain: Uint8Array) => void) {
 		const plain = channel === 'relay' && raw[0] === 0xfa ? raw.slice(2) : raw
@@ -881,6 +884,63 @@ describe('WebSession 快捷键与显示控制', () => {
 		} })
 		session.refreshVideo()
 		expect(server.clientMessages.at(-1)?.payload.union).toMatchObject({ oneofKind: 'misc', misc: { union: { oneofKind: 'refreshVideo', refreshVideo: true } } })
+	})
+
+	it('Linux 对端 Ctrl+Alt+Del 发送 Legacy 的 Alt+Ctrl+Delete 并释放修饰键', async () => {
+		const linuxPeer = message.PeerInfo.create({
+			username: 'test-user', hostname: 'linux-test', platform: 'Linux', sasEnabled: false, currentDisplay: 0,
+			displays: [message.DisplayInfo.create({ width: 1080, height: 1920 })],
+		})
+		const server = installServer({ peer: linuxPeer })
+		const { session, events } = setup()
+		await session.connect()
+		expect(events.onPeerInfo).toHaveBeenLastCalledWith(linuxPeer)
+		session.shortcut('ctrl-alt-del')
+		const keyMessages = server.clientMessages
+			.filter(entry => entry.payload.union.oneofKind === 'keyEvent')
+			.map(entry => entry.payload.union.oneofKind === 'keyEvent' ? entry.payload.union.keyEvent : null)
+		expect(keyMessages).toHaveLength(3)
+		expect(keyMessages[0]).toMatchObject({
+			mode: message.KeyboardMode.Legacy, down: true, press: true,
+			union: { oneofKind: 'controlKey', controlKey: message.ControlKey.Delete },
+			modifiers: [message.ControlKey.Alt, message.ControlKey.Control],
+		})
+		expect(keyMessages[1]).toMatchObject({
+			mode: message.KeyboardMode.Legacy, down: false, press: false,
+			union: { oneofKind: 'controlKey', controlKey: message.ControlKey.Control },
+			modifiers: [message.ControlKey.Alt],
+		})
+		expect(keyMessages[2]).toMatchObject({
+			mode: message.KeyboardMode.Legacy, down: false, press: false,
+			union: { oneofKind: 'controlKey', controlKey: message.ControlKey.Alt },
+			modifiers: [],
+		})
+	})
+
+	it('显示服务推来的精简 PeerInfo 不覆盖登录时的平台、主机名和 SAS 能力', async () => {
+		const windowsPeer = message.PeerInfo.create({
+			username: 'alice', hostname: 'WIN-PC', platform: 'Windows', sasEnabled: true, version: '1.5.5',
+			currentDisplay: 0,
+			displays: [message.DisplayInfo.create({ width: 1920, height: 1080 })],
+		})
+		installServer({ peer: windowsPeer })
+		const { session, events } = setup()
+		await session.connect()
+		const rtc = rtcMock.WebRtcTransport.instances[0]
+		// display_service::displays_to_msg：只有 displays，platform/hostname/sas_enabled 都是默认值。
+		rtc.receive(encodeMessage(message.Message.create({ union: { oneofKind: 'peerInfo', peerInfo: message.PeerInfo.create({
+			currentDisplay: 0,
+			displays: [message.DisplayInfo.create({ width: 1280, height: 720 })],
+		}) } })))
+		await microtasks()
+		const merged = events.onPeerInfo.mock.calls.at(-1)?.[0]
+		expect(merged).toMatchObject({
+			platform: 'Windows', hostname: 'WIN-PC', username: 'alice', sasEnabled: true, version: '1.5.5',
+		})
+		expect(merged?.displays[0]).toMatchObject({ width: 1280, height: 720 })
+		expect(session.remoteSize).toEqual({ width: 1280, height: 720 })
+		// 平台仍在，Windows 的 SAS 门控照常生效。
+		expect(() => session.shortcut('ctrl-alt-del')).not.toThrow()
 	})
 
 	it('显示设置等待远端回报后才更新；分辨率不伪造成功，多屏坐标包含原点', async () => {

@@ -5,7 +5,8 @@ type ShortcutDefinition = Shortcut & { key: message.ControlKey | string; modifie
 
 const definitions: ShortcutDefinition[] = [
 	{ id: 'alt-tab', label: 'Alt+Tab', key: message.ControlKey.Tab, modifiers: [message.ControlKey.Alt] },
-	{ id: 'ctrl-alt-del', label: 'Ctrl+Alt+Del', key: message.ControlKey.CtrlAltDel, windowsOnly: true, sas: true },
+	// Windows 上走专用 SAS 键；其他平台按 RustDesk 原生行为退化为 Legacy 的 Alt+Ctrl+Delete。
+	{ id: 'ctrl-alt-del', label: 'Ctrl+Alt+Del', key: message.ControlKey.Delete, modifiers: [message.ControlKey.Alt, message.ControlKey.Control], sas: true },
 	{ id: 'ctrl-shift-esc', label: 'Ctrl+Shift+Esc', key: message.ControlKey.Escape, modifiers: [message.ControlKey.Control, message.ControlKey.Shift], windowsOnly: true },
 	{ id: 'win', label: 'Win', key: message.ControlKey.Meta, windowsOnly: true },
 	{ id: 'win-d', label: 'Win+D', key: 'd', modifiers: [message.ControlKey.Meta], windowsOnly: true },
@@ -25,25 +26,35 @@ export const SHORTCUTS: Array<{ id: string; label: string; windowsOnly?: boolean
 	({ key, modifiers, ...shortcut }) => shortcut,
 )
 
+function isWindowsPlatform(platform: string): boolean {
+	const normalized = platform.trim().toLowerCase()
+	return normalized === 'windows' || normalized.startsWith('windows ') || normalized === 'win32' || normalized === 'win64'
+}
+
 /** 页面和实际发送共用同一条规则，避免菜单放行但会话拒绝。 */
 export function shortcutUnavailableReason(id: string, info: Pick<message.PeerInfo, 'platform' | 'sasEnabled'>): string | null {
 	const shortcut = SHORTCUTS.find(item => item.id === id)
 	if (!shortcut) return '未知快捷键'
-	const platform = info.platform.trim().toLowerCase()
-	const windows = platform === 'windows' || platform.startsWith('windows ') || platform === 'win32' || platform === 'win64'
+	const windows = isWindowsPlatform(info.platform)
 	if (shortcut.windowsOnly && !windows) return `仅适用于 Windows（对端：${info.platform.trim() || '未上报平台'}）`
-	if (shortcut.sas && !info.sasEnabled) return '对端未启用安全注意序列；需要安装服务并允许 Ctrl+Alt+Del，完成后重新连接'
+	// 只有 Windows 对端依赖专用 SAS 键；其他平台按官方行为发普通的 Alt+Ctrl+Delete，
+	// 不要求对端启用安全注意序列。
+	if (shortcut.sas && windows && !info.sasEnabled) return '对端未启用安全注意序列；需要安装服务并允许 Ctrl+Alt+Del，完成后重新连接'
 	return null
 }
 
-export function shortcutEvents(id: string): message.KeyEvent[] {
+export function shortcutEvents(id: string, platform = ''): message.KeyEvent[] {
 	const shortcut = definitions.find((entry) => entry.id === id)
 	if (!shortcut) throw new RangeError('未知快捷键')
-	const modifiers = [...(shortcut.modifiers ?? [])]
+	// 与 RustDesk 官方 event_ctrl_alt_del 一致：Windows 用专用 SAS 键，
+	// 其余平台用 Legacy 的 Alt+Ctrl+Delete 组合（X11 下表现为 Delete 按下）。
+	const sasKey = id === 'ctrl-alt-del' && isWindowsPlatform(platform)
+	const key = sasKey ? message.ControlKey.CtrlAltDel : shortcut.key
+	const modifiers = sasKey ? [] : [...(shortcut.modifiers ?? [])]
 	// Legacy 的 chr 是 Unicode 码点；Map 的 chr 是被控端扫描码，不能混用。
-	const union: message.KeyEvent['union'] = typeof shortcut.key === 'string'
-		? { oneofKind: 'chr', chr: shortcut.key.codePointAt(0)! }
-		: { oneofKind: 'controlKey', controlKey: shortcut.key }
+	const union: message.KeyEvent['union'] = typeof key === 'string'
+		? { oneofKind: 'chr', chr: key.codePointAt(0)! }
+		: { oneofKind: 'controlKey', controlKey: key }
 	const events = [message.KeyEvent.create({
 		down: true,
 		press: true,

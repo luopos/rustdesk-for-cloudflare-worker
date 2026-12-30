@@ -282,6 +282,25 @@ function relayTraceId(value: string): string {
 	return normalized.length >= 8 ? normalized.slice(-8) : ''
 }
 
+/** Log only useful ICE candidate attributes; never include its address or raw line. */
+function summarizeIceCandidate(candidate: string): {
+	candidateBytes: number
+	candidateType: string
+	candidateProtocol: string
+} {
+	const tokens = candidate.trim().split(/\s+/)
+	const typeIndex = tokens.findIndex((token) => token.toLowerCase() === 'typ')
+	const candidateType = typeIndex >= 0 ? tokens[typeIndex + 1]?.toLowerCase() ?? '' : ''
+	const candidateProtocol = tokens[2]?.toLowerCase() ?? ''
+	return {
+		candidateBytes: new TextEncoder().encode(candidate).length,
+		candidateType: ['host', 'srflx', 'prflx', 'relay'].includes(candidateType)
+			? candidateType : 'unknown',
+		candidateProtocol: ['udp', 'tcp'].includes(candidateProtocol)
+			? candidateProtocol : 'unknown',
+	}
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
 	return typeof value === 'object' && value !== null
 		? value as Record<string, unknown>
@@ -2151,7 +2170,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			// comes back as a plain offer-less `PunchHoleRequest` and takes the
 			// classic relay path below.
 			if (res.webrtcSdpAnswer) {
-				this.sendRendezvous({
+				const delivered = this.sendRendezvous({
 					punchHoleResponse: rendezvous.PunchHoleResponse.create({
 						// Never empty, and must decode to a non-zero port.
 						socketAddr: encodeMangledAddr(placeholderPunchIp(), randomPunchPort()),
@@ -2162,12 +2181,11 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 					}),
 				}, route.socket)
 
-				logEvent('webrtc answer relayed', {
+				logEvent(delivered ? 'webrtc answer relayed' : 'webrtc answer delivery failed', {
+					delivered,
 					answerBytes: res.webrtcSdpAnswer.length,
 					addrV6Bytes: res.socketAddrV6.length,
-					peerId: signerId,
-					uuid: res.uuid,
-					accountId: route.accountId,
+					traceId: relayTraceId(res.uuid),
 					attemptId: route.attemptId ?? '',
 					stageMs: Date.now() - route.createdAt,
 				})
@@ -3155,7 +3173,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			return
 		}
 
-		this.sendRendezvous({
+		const delivered = this.sendRendezvous({
 			punchHoleResponse: rendezvous.PunchHoleResponse.create({
 				// Never empty: the controller treats an empty `socket_addr` as a
 				// failure and `AddrMangle::decode` must yield a non-zero port.
@@ -3172,11 +3190,12 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			}),
 		}, route.socket)
 
-		logEvent('punch answered', {
+		logEvent(delivered ? 'punch answered' : 'punch answer delivery failed', {
+			attemptId: route.attemptId ?? '',
+			delivered,
 			answerBytes: phs.webrtcSdpAnswer.length,
 			addrV6Bytes: phs.socketAddrV6.length,
-			peerId: answererId,
-			accountId: route.accountId,
+			elapsedMs: Date.now() - route.createdAt,
 		})
 	}
 
@@ -3206,24 +3225,28 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 
 		const isolation = accountIsolationEnabled(this.env)
 		const peerId = ice.id.trim()
+		const direction = ice.socketAddr.length > 0 ? 'target-to-controller' : 'controller-to-target'
+		const candidateMeta = summarizeIceCandidate(ice.candidate)
 		let target: WebSocket | undefined
+		let attemptId = ''
 		if (ice.socketAddr.length > 0) {
 			const route = this.routeFor(ice.socketAddr)
+			attemptId = route?.attemptId ?? ''
 			if (route && isolation && !this.validateTargetResponse(route, socket, peerId)) {
 				logEvent('ice candidate rejected', {
+					attemptId: route.attemptId ?? '',
 					reason: 'route or target mismatch',
-					peerId,
-					targetId: route.targetId,
 				})
 				return
 			}
 			target = route?.socket
 		} else if (peerId) {
+			const route = this.findRouteForSocket(socket, peerId)
+			attemptId = route?.attemptId ?? ''
 			if (isolation) {
 				// Controller → target candidates must come back on the exact
 				// socket that created the punch, and the target must still be a
 				// session of the same account.
-				const route = this.findRouteForSocket(socket, peerId)
 				const targetSession = this.sessions.get(peerId)
 				const sender = this.getSessionForSocket(socket)
 				if (!route
@@ -3236,8 +3259,8 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 					|| (route.targetUuid && targetSession.uuid
 						&& targetSession.uuid !== route.targetUuid)) {
 					logEvent('ice candidate rejected', {
+						attemptId,
 						reason: 'requester socket or target mismatch',
-						peerId,
 					})
 					return
 				}
@@ -3249,13 +3272,23 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 
 		if (!target || !isOpen(target)) {
 			logEvent('ice candidate dropped', {
+				attemptId,
+				direction,
 				routedByAddr: ice.socketAddr.length > 0,
-				peerId: ice.id,
+				...candidateMeta,
 			})
 			return
 		}
 
-		this.sendRendezvous({ iceCandidate: ice }, target)
+		const startedAt = Date.now()
+		const delivered = this.sendRendezvous({ iceCandidate: ice }, target)
+		logEvent(delivered ? 'ice candidate forwarded' : 'ice candidate delivery failed', {
+			attemptId,
+			direction,
+			delivered,
+			elapsedMs: Date.now() - startedAt,
+			...candidateMeta,
+		})
 	}
 
 	private routeFor(addr: Uint8Array): PunchRoute | undefined {
@@ -3272,6 +3305,14 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		}
 		if (!isOpen(route.socket)) {
 			this.punchRoutes.delete(addrHex)
+			return undefined
+		}
+		if (route.createdAt + this.punchSignalTimeoutMs <= Date.now()) {
+			this.punchRoutes.delete(addrHex)
+			logEvent('punch route expired', {
+				attemptId: route.attemptId ?? '',
+				ageMs: Date.now() - route.createdAt,
+			})
 			return undefined
 		}
 		return route

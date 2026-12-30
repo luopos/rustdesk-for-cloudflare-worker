@@ -527,6 +527,30 @@ describe('客户端地址簿 POST /api/ab', () => {
 		expect(row.note).toBe('')
 	})
 
+	it('地址簿删除后，设备再次上报和另一端刷新都不会把它加回列表', async () => {
+		const removed = { id: '111111111', alias: '同名设备' }
+		const kept = { id: '222222222', alias: '同名设备' }
+		await registerConsoleUser()
+		const desktop = (await clientLogin({ id: removed.id, uuid: 'desktop-uuid' })).body.access_token!
+		const other = (await clientLogin({ id: kept.id, uuid: 'phone-uuid' })).body.access_token!
+		expect((await pushAb(desktop, abData([removed, kept]))).status).toBe(200)
+		expect((await readAb(other)).payload!.peers).toHaveLength(2)
+
+		// LegacyAb.deletePeers 会上传删掉目标 ID 后的完整列表。
+		expect((await pushAb(desktop, abData([kept]))).status).toBe(200)
+		const report = await call('/api/currentUser', jsonInit('POST', {
+			id: removed.id, uuid: 'desktop-uuid', deviceInfo: DEVICE_INFO,
+		}, { bearer: desktop }))
+		expect(report.status).toBe(200)
+		for (const token of [desktop, other]) {
+			const { payload } = await readAb(token)
+			expect(payload!.peers.map((peer) => peer.id)).toEqual([kept.id])
+			const page = await call('/api/peers?current=1&pageSize=100&accessible=', bearer(token))
+			expect(await page.json()).toMatchObject({ total: 1, data: [{ id: kept.id }] })
+		}
+		expect(await peerIds(await currentUserId())).toEqual([kept.id])
+	})
+
 	it('推送空地址簿就是清空，之后 GET 回 null', async () => {
 		const token = await clientToken()
 		const userId = await currentUserId()

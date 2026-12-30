@@ -25,6 +25,7 @@
 		"scripts/webclient-probe.ts",
 		"test/webclient-session.test.ts",
 		"test/webclient-webrtc.test.ts",
-		"test/webclient-controls.test.ts"
+		"test/webclient-controls.test.ts",
+		"test/webclient-server-key.test.ts"
 	]
 }
